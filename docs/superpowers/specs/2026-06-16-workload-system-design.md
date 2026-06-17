@@ -1,13 +1,13 @@
 ---
 title: Workload System Design
-date: 2026-06-16
+date: 2026-06-17
 tags:
   - workload
   - obsidian
   - dashboard
   - design-spec
 status: draft
-scope: phase-1-and-phase-2
+scope: task-subtask-refactor
 source_note: "[[HYA/Workload/2026/June 2026 Workload]]"
 database: "[[HYA/Workload/2026/tasks-database.sheet]]"
 ---
@@ -16,28 +16,30 @@ database: "[[HYA/Workload/2026/tasks-database.sheet]]"
 
 ## Summary
 
-This spec defines a workload management system for Obsidian with these principles:
+This spec defines the revised workload management system for Obsidian with these principles:
 
-- [[HYA/Workload/2026/tasks-database.sheet]] is the single source of truth.
+- [[HYA/Workload/2026/tasks-database.sheet]] remains the single source of truth.
 - Monthly workload notes such as [[HYA/Workload/2026/June 2026 Workload]] act as dashboards and navigation surfaces.
-- Each epic, task, and subtask can have its own detail note under [[HYA/Workload/2026/items]].
-- Daily updates remain on the same database row through cumulative fields plus appended worklog history.
-- Delivery is staged: Phase 1 creates a stable usable system; Phase 2 upgrades it toward a more interactive workspace.
+- The canonical hierarchy is now **Task -> Subtask** only.
+- **Subtask** is the only execution unit for day-to-day updates.
+- **Task** is a planning and roll-up layer with optional manual overrides.
+- Only **Subtask** owns `detail_note` and `worklog`.
 
 ## Goals
 
-1. Allow daily updates for epic, task, and subtask items, including hours spent, short descriptions, status changes, and next actions.
-2. Make hierarchy visible from the monthly dashboard: Epic -> Task -> Subtask.
-3. Support drill-down from the dashboard into per-item detail notes.
-4. Preserve a single primary data store to avoid divergence.
-5. Keep the system simple enough for daily use inside Obsidian.
+1. Simplify the workload model from three levels to two.
+2. Preserve one canonical database instead of splitting into multiple stores.
+3. Make Task rows easier to understand as planning groups rather than mixed execution records.
+4. Make Subtask rows the only place where daily work updates happen.
+5. Keep dashboard, notes, and documentation aligned with the same mental model.
 
 ## Non-goals
 
-- Full bidirectional sync between notes and the sheet database.
-- A second standalone daily-log database.
-- Heavy automation that depends on fragile inline editing behavior.
-- Replacing the sheet database as the canonical store.
+- Keeping backward compatibility with the old Epic layer.
+- Maintaining Task detail notes as a first-class concept.
+- Allowing Task rows to remain primary execution records.
+- Introducing a second daily-log database.
+- Implementing true inline editing in dashboard views.
 
 ## Current Context
 
@@ -47,69 +49,102 @@ Current relevant files:
 - [[HYA/Workload/2026/tasks-database.sheet]]
 - [[HYA/Workload/2026/2026]]
 
-Current database already includes core hierarchy and workload fields such as:
+The current database already contains:
 
 - `task_id`
 - `task_type`
 - `parent_task_id`
-- `epic_id`
 - `estimated_hours`
 - `actual_hours`
-- `notes`
-- `scope`
-- `status`
-- `month`
-- `start_month`
-- `end_month`
+- `worklog`
+- `last_update`
+- `next_action`
+- `progress_percent`
+- `detail_note`
 
-This is enough to build on without changing the core model.
+The main change in this redesign is not adding a second system. It is redefining how these fields behave in a stricter two-level model.
 
 ## Core Design Principles
 
 ### 1. Single source of truth
 
-[[HYA/Workload/2026/tasks-database.sheet]] remains the authoritative source for:
+[[HYA/Workload/2026/tasks-database.sheet]] remains authoritative for:
 
-- hierarchy
-- status
+- Task and Subtask hierarchy
+- planning metadata
+- execution status
 - hours
-- summary notes
 - worklog history
-- next action
+- next actions
 - detail note mapping
 
-### 2. Dashboard for navigation, sheet for persistence
+### 2. Task is planning, Subtask is execution
 
-Monthly notes provide:
+The system distinguishes clearly between two row types:
+
+#### Task
+
+Task is used for:
+
+- grouping work
+- planning
+- roll-up summaries
+- optional manual override of roll-up values
+
+Task is **not** the normal place for detailed daily execution updates.
+
+#### Subtask
+
+Subtask is used for:
+
+- actual day-to-day execution
+- worklog updates
+- progress tracking
+- detail notes
+- concrete next actions
+
+### 3. Dashboard for navigation, sheet for persistence
+
+Monthly dashboard notes provide:
 
 - summary metrics
-- hierarchy views
-- recent updates
-- attention views
-- links into details
+- Task -> Subtask hierarchy views
+- recent update views
+- attention and focus views
+- links into Subtask detail notes
 
-The sheet provides the actual persisted values.
+The sheet provides the persisted data.
 
-### 3. Detail notes for context, not ownership
+### 4. Detail notes only where they help
 
-Item notes are for:
+Only Subtask rows keep `detail_note`.
 
-- richer context
-- longer-form notes
-- drill-down reading
-- related links and supporting detail
+Task rows do not need standalone detail notes because:
 
-They do not replace the database row.
+- they are no longer execution records
+- they mainly summarize or group Subtasks
+- reducing Task notes lowers maintenance overhead
 
-### 4. Worklog stored on the same item row
+## Canonical Data Model
 
-Daily updates are preserved in the same row through a `worklog` field while cumulative progress remains in `actual_hours`, `status`, and related summary fields.
+### Allowed row types
 
-## Data Model
+The canonical row types are:
 
-### Existing fields retained
+- `Task`
+- `Subtask`
 
-The following existing fields remain part of the canonical schema:
+The old `Epic` row type is removed entirely.
+
+### Hierarchy rules
+
+- A `Task` row must have an empty `parent_task_id`
+- A `Subtask` row must have `parent_task_id` pointing to a valid `Task`
+- Every `Task` must have at least one `Subtask`
+
+### Field rules by row type
+
+#### Fields retained in the canonical schema
 
 - `task_id`
 - `month`
@@ -129,360 +164,353 @@ The following existing fields remain part of the canonical schema:
 - `scope`
 - `task_type`
 - `parent_task_id`
-- `epic_id`
 - `start_month`
 - `end_month`
-
-### New fields for Phase 1
-
-The following fields should be added to the sheet schema:
-
 - `detail_note`
 - `worklog`
 - `last_update`
 - `next_action`
 - `progress_percent`
 
-### Field definitions
+#### Removed field
 
-#### `detail_note`
-Stores the internal note link for the item detail page.
+- `epic_id`
 
-Examples:
+## Row semantics
 
-- `[[HYA/Workload/2026/items/2026-Q2-003]]`
-- `[[HYA/Workload/2026/items/2026-06-014]]`
+### Task semantics
 
-#### `worklog`
-Stores appended daily update history for the same item row.
+Task keeps planning-oriented fields such as:
 
-Recommended format:
+- `title`
+- `priority`
+- `due_date`
+- `estimated_hours`
+- `category`
+- `status`
 
-```text
-2026-06-16 | 2h | Fixed API validation and added test data
-2026-06-17 | 1.5h | Followed up UAT issues and improved error handling
-2026-06-18 | 0.5h | Organized next actions and open questions
-```
+Task also keeps these fields as **optional manual override fields**:
 
-#### `last_update`
-Stores the most recent update date. Used for recency views and stale-item detection.
+- `status`
+- `actual_hours`
+- `next_action`
+- `progress_percent`
+- `last_update`
 
-#### `next_action`
-Stores the immediate next step for the item. Used for focus and action views.
+If a Task field is empty, the dashboard computes an effective value from child Subtasks.
 
-#### `progress_percent`
-Stores a manual progress value for items in progress. Most useful for tasks and subtasks.
+Task does **not** normally use:
 
-### Field responsibility split
+- `worklog`
+- `detail_note`
 
-- `notes`: stable summary, context, or longer-lived explanation
-- `worklog`: day-by-day update history
-- `actual_hours`: cumulative spent time
-- `progress_percent`: current completion estimate
-- `next_action`: what should happen next
+These should be empty after migration.
 
-## Worklog Update Rules
+### Subtask semantics
 
-Each daily update for a row should apply these actions together:
+Subtask is the execution record and directly owns:
 
-1. Add today's hours into `actual_hours`.
-2. Append one new line into `worklog`.
-3. Set `last_update` to today's date.
-4. Update `status` if needed.
-5. Update `next_action` if needed.
-6. Update `progress_percent` if needed.
+- `status`
+- `actual_hours`
+- `worklog`
+- `last_update`
+- `next_action`
+- `progress_percent`
+- `detail_note`
 
-Recommended entry format:
+## Roll-up and override rules
+
+### General rule
+
+For these Task-level fields:
+
+- `status`
+- `actual_hours`
+- `next_action`
+- `progress_percent`
+- `last_update`
+
+the rule is:
+
+1. If the Task field has a value, treat it as a manual override.
+2. Otherwise compute the effective value from Subtasks.
+
+### `effective_status`
+
+Task `status` works like this:
+
+1. Use Task `status` if present.
+2. Otherwise roll up from Subtasks:
+
+- all `Done` -> `Done`
+- all `Cancelled` -> `Cancelled`
+- any `In Progress` -> `In Progress`
+- some `Done` but not all -> `In Progress`
+- any `On Hold` -> `On Hold`
+- all `Not Started` -> `Not Started`
+- any other mixed case -> `In Progress`
+
+### `effective_actual_hours`
+
+1. Use Task `actual_hours` if present.
+2. Otherwise sum child Subtask `actual_hours`.
+
+### `effective_next_action`
+
+1. Use Task `next_action` if present.
+2. Otherwise pick one child Subtask next action from non-done, non-cancelled Subtasks with non-empty `next_action`.
+
+Recommended selection order:
+
+1. `In Progress`
+2. `Not Started`
+3. `On Hold`
+
+Then prioritize by:
+
+1. earlier `due_date`
+2. higher `priority`
+3. newer `last_update`
+
+### `effective_progress_percent`
+
+1. Use Task `progress_percent` if present.
+2. Otherwise calculate from Subtasks using weighted progress based on `estimated_hours`.
+
+For each Subtask:
+
+- use `progress_percent` if present
+- else if `status = Done`, use `100`
+- else if `status = Not Started`, use `0`
+- else if `estimated_hours > 0`, use `min(round(actual_hours / estimated_hours * 100), 99)`
+- else if `status = In Progress`, use `25`
+- else if `status = On Hold`, use `0`
+- else use `0`
+
+### `effective_last_update`
+
+1. Use Task `last_update` if present.
+2. Otherwise use the newest child Subtask date from:
+   - `last_update`
+   - otherwise `completed_date`
+
+## Worklog rules
+
+### Task
+
+Task does not keep `worklog`.
+
+The field should be empty after migration.
+
+### Subtask
+
+Subtask owns worklog history in this format:
 
 ```text
 YYYY-MM-DD | Xh | Short update summary
 ```
 
-This preserves history without creating a second log database.
+Examples:
 
-## File Structure
+- `2026-06-16 | 2h | Fixed API validation and added test data`
+- `2026-06-17 | 1.5h | Followed up UAT issues`
 
-### Existing structure
+## Detail note rules
 
-- [[HYA/Workload/2026/June 2026 Workload]]
+### Task
+
+Task does not keep a detail note.
+
+`detail_note` should be empty.
+
+### Subtask
+
+Subtask keeps the detail note link, for example:
+
+- `[[HYA/Workload/2026/items/2026-06-014-01]]`
+- `[[HYA/Workload/2026/items/2026-06-014-02]]`
+
+## ID rules
+
+### Task IDs
+
+Task IDs should remain stable where possible.
+
+### Subtask IDs
+
+All Subtask IDs should be normalized to:
+
+```text
+<parent_task_id>-01
+<parent_task_id>-02
+<parent_task_id>-03
+```
+
+This applies both to existing Subtasks and to auto-generated Subtasks created during migration.
+
+## Migration rules
+
+### Hierarchy migration
+
+1. Delete all Epic rows.
+2. Remove the `epic_id` column.
+3. Promote Tasks that previously sat under an Epic into top-level Tasks.
+4. Clear `parent_task_id` for any Task that previously pointed to an Epic.
+
+### Ensure every Task has at least one Subtask
+
+For each Task:
+
+- if it already has Subtasks, normalize and keep them
+- if it has no Subtasks, generate one with ID `<task_id>-01`
+
+### Execution data migration
+
+If a Task previously behaved like an execution record, move these fields down into a Subtask:
+
+- `actual_hours`
+- `worklog`
+- `next_action`
+- `progress_percent`
+- `last_update`
+- `detail_note`
+
+Then clear the Task copies so they do not accidentally become overrides after migration.
+
+### Existing Task notes
+
+If a Task has an existing note with meaningful user-authored content:
+
+- if the Task has no Subtask, move that content into the generated `<task_id>-01` Subtask note
+- if the Task already has Subtasks, create a dedicated carry-over Subtask and move the Task note content there
+
+This avoids forcing Task-level historical content into an unrelated existing Subtask.
+
+## File structure
+
+### Canonical database
+
 - [[HYA/Workload/2026/tasks-database.sheet]]
 
-### New structure introduced in Phase 1
+### Dashboard
 
-Create item notes in:
+- [[HYA/Workload/2026/June 2026 Workload]]
+
+### Hub
+
+- [[HYA/Workload/2026/2026]]
+
+### Detail notes
+
+The items folder becomes Subtask-only:
 
 - [[HYA/Workload/2026/items]]
+- [[HYA/Workload/2026/items/_subtask-template]]
 
-Recommended note naming:
+Task and Epic notes are removed after migration.
 
-- [[HYA/Workload/2026/items/2026-Q2-003]]
-- [[HYA/Workload/2026/items/2026-06-014]]
-- [[HYA/Workload/2026/items/2026-06-016]]
+## Monthly dashboard design
 
-## Item Detail Note Design
+### Dashboard summary
 
-Each item note should follow a lightweight template with frontmatter plus structured sections.
+Keep the summary section, but compute execution metrics from Subtasks as the operational units.
 
-### Recommended frontmatter
+### Progress hierarchy
 
-```yaml
----
-task_id: 2026-06-014
-title: Core API Build
-task_type: Task
-status: In Progress
-month: 2026-06
-epic_id: 2026-Q2-003
-parent_task_id: 2026-Q2-003
-database: [[HYA/Workload/2026/tasks-database.sheet]]
----
-```
+The hierarchy becomes:
 
-### Recommended body structure
+- Task
+  - Subtask
 
-```md
-# Core API Build
+Each Task card should show:
 
-## Summary
-- Status: In Progress
-- Estimated: 24h
-- Actual: 9h
-- Progress: 40%
-- Last update: 2026-06-16
+- title
+- effective status
+- effective actual / estimated hours
+- effective progress percent
+- effective last update
+- effective next action
+- optional marker if a displayed value is manually overridden
 
-## Hierarchy
-- Epic: [[HYA/Workload/2026/items/2026-Q2-003]]
-- Parent: [[HYA/Workload/2026/items/2026-Q2-003]]
-
-## Scope
-...
-
-## Notes
-...
-
-## Next action
-...
-
-## Worklog
-- 2026-06-16 | 2h | ...
-- 2026-06-17 | 1.5h | ...
-
-## Child items
-...
-```
-
-### Detail note role in Phase 1
-
-Detail notes are drill-down context pages. They are not expected to perform automatic write-back into the sheet in Phase 1.
-
-## Monthly Dashboard Design
-
-Monthly dashboard notes such as [[HYA/Workload/2026/June 2026 Workload]] should be structured into the following sections.
-
-### A. Dashboard Summary
-
-Purpose:
-
-- provide monthly snapshot
-- show work item counts
-- show completion
-- show hours used
-- show time context
-
-This section can build on the existing DataviewJS dashboard.
-
-### B. Epic Tree View
-
-For each epic, display:
+Each Subtask entry should show:
 
 - title
 - status
-- estimated versus actual hours
-- progress summary based on child tasks
-- child task count
-- detail note link
-
-### C. Task Tree View
-
-For each task under an epic, display:
-
-- title
-- status
-- priority
-- actual versus estimated hours
-- due date
-- next action
-- detail note link
-
-### D. Subtask Tree View
-
-For each subtask under a task, display:
-
-- title
-- status
+- actual / estimated hours
 - progress percent
-- actual versus estimated hours
 - last update
+- next action
 - recent worklog snippet
 - detail note link
 
-### E. Recently Updated
+### Analytics views
 
-Show items sorted by `last_update` descending to highlight recent work.
+Analytics should become Subtask-centered:
 
-### F. Needs Attention
+- Recently updated
+- Needs attention
+- Overrun items
+- Stale items
+- This week focus
 
-Show items that match one or more of these conditions:
+Task appears as a roll-up grouping layer, not the primary worklog layer.
 
-- `status = On Hold`
-- overdue or near due date
-- `next_action` is empty
-- item has not been updated recently
-- item is over estimated hours
+## Daily update workflow
 
-## Daily Update Workflow
+### Normal workflow
 
-### Phase 1 workflow
-
-1. Open the monthly workload dashboard note.
-2. Locate the target epic, task, or subtask from the hierarchy.
-3. Choose one of two paths:
-   - quick update: edit the row in the sheet
-   - deeper context: open the detail note first, then update the row in the sheet
-4. Update the row fields:
+1. Open [[HYA/Workload/2026/June 2026 Workload]].
+2. Navigate to the parent Task.
+3. Choose the target Subtask.
+4. Update the matching Subtask row in [[HYA/Workload/2026/tasks-database.sheet]].
+5. Update these Subtask fields together:
    - `actual_hours`
    - `worklog`
    - `last_update`
    - `status`
    - `next_action`
    - `progress_percent`
-5. Return to the monthly dashboard and verify the updated summary and hierarchy views.
+6. Return to the dashboard and confirm Task roll-up values look correct.
 
-### Why this workflow is preferred
+### Task updates
 
-It is stable, easy to reason about, and avoids depending on fragile inline write-back behavior.
+Task is not the normal place for detailed execution updates.
 
-## Phase 1 Scope
+Task rows should only be edited directly when:
 
-Phase 1 delivers a stable, usable baseline.
+- adjusting planning metadata
+- deliberately applying a manual override to one of the roll-up fields
 
-### Includes
+## Link migration rules
 
-- schema expansion in the sheet
-- item detail note location and template
-- monthly dashboard hierarchy improvements
-- recent update and attention views
-- documented daily update workflow
+The vault should be updated to the new IDs directly.
 
-### Excludes
+Rules:
 
-- full inline editing from dashboard blocks
-- automated note-to-sheet synchronization
-- separate daily log database
-- advanced automation for update entry
+- update all old Subtask IDs to normalized `<task_id>-NN` IDs
+- update all workload note links accordingly
+- do not keep legacy redirect note stubs
+- do not leave old workload references behind intentionally
 
-## Phase 2 Scope
+## Success criteria
 
-Phase 2 upgrades the experience without changing the core architecture.
+The redesign is successful when:
 
-### Goal
+1. The workload system uses only Task and Subtask.
+2. Every Task has at least one Subtask.
+3. Subtask is the only execution unit for daily updates.
+4. Task no longer needs a detail note or worklog.
+5. Dashboard, notes, and documentation all reflect the same two-level model.
+6. The vault contains no unresolved references to the removed Epic model.
 
-Transform the monthly dashboard from a dashboard into a lightweight operational workspace.
-
-### Phase 2 enhancements
-
-#### 1. Better drill-down UX
-
-Make epic, task, and subtask presentation feel more tree-like and easier to scan.
-
-Expected improvements:
-
-- epic cards
-- clearer nested task lists
-- expandable subtask sections
-- stronger visual separation between levels
-
-#### 2. Quick update entry
-
-Add lightweight update helpers to the monthly dashboard, such as:
-
-- `Open Sheet`
-- `Open Detail`
-- `Update Today`
-- copyable daily update format
-
-Phase 2 should begin with helper-style entry points rather than full inline editing.
-
-#### 3. Recent worklog preview
-
-For tasks and subtasks, display the latest one to three worklog entries directly in the dashboard.
-
-#### 4. Roll-up indicators
-
-Add aggregated indicators to epic and task levels, such as:
-
-- done count versus total count
-- child hours roll-up
-- latest child update date
-
-#### 5. Operational analytics blocks
-
-Add blocks such as:
-
-- Recently Updated
-- Stale Items
-- Overrun Items
-- This Week Focus
-
-## Why Phase 2 does not start with true inline editing
-
-True inline editing inside an Obsidian dashboard view can be fragile depending on plugin behavior and rendering context. The system should first become useful and trustworthy, then grow interaction layers carefully.
-
-## Risks and Constraints
-
-1. Sheet plugin structure is JSON-like and may be cumbersome to edit manually at scale.
-2. DataviewJS is strong for rendering but not ideal as a primary write surface.
-3. Long `worklog` fields may become visually dense; dashboard views should display only recent snippets.
-4. Dual maintenance risk exists if notes are treated as canonical. The sheet must remain authoritative.
-
-## Recommended Rollout
-
-### Phase 1 first
-
-Build the reliable baseline:
-
-- add fields
-- add detail notes
-- improve the monthly dashboard
-- document the update routine
-
-### Phase 2 second
-
-After Phase 1 is in regular use, layer on:
-
-- better drill-down visuals
-- quick update entry points
-- worklog previews
-- attention and action dashboards
-
-## Success Criteria
-
-The design is successful when:
-
-1. A daily update can be completed quickly from the monthly dashboard flow.
-2. Each item can be understood at both summary and detail levels.
-3. Epic, task, and subtask relationships are visually clear.
-4. Worklog history is preserved without requiring a second database.
-5. The system remains maintainable inside the current Obsidian vault structure.
-
-## Final Recommendation
+## Final recommendation
 
 Adopt this architecture:
 
-- [[HYA/Workload/2026/tasks-database.sheet]] as canonical data store
-- monthly workload notes as dashboard surfaces
-- per-item notes under [[HYA/Workload/2026/items]] for drill-down context
-- Phase 1 for stable usability
-- Phase 2 for interactive workflow upgrades
+- [[HYA/Workload/2026/tasks-database.sheet]] as the canonical store
+- Task -> Subtask as the only hierarchy
+- Task as planning plus roll-up with optional manual override
+- Subtask as the only execution layer
+- Subtask-only detail notes under [[HYA/Workload/2026/items]]
 
-This preserves simplicity while giving a clear path from a practical dashboard to a richer workload workspace.
+This removes the unnecessary middle complexity of the previous three-level structure and creates a cleaner daily operating model.
