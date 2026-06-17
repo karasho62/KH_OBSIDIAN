@@ -1,11 +1,13 @@
 ---
-title: Workload Item Template
+title: Workload Subtask Template
 tags:
   - workload
+  - subtask
   - template
+database: "[[HYA/Workload/2026/tasks-database.sheet]]"
 ---
 
-# Workload Item
+# Workload Subtask
 
 ## Summary
 - Status:
@@ -13,10 +15,8 @@ tags:
 - Actual:
 - Progress:
 - Last update:
-
-## Hierarchy
-- Epic:
-- Parent:
+- Due date:
+- Parent task:
 
 ## Scope
 
@@ -25,5 +25,3 @@ tags:
 ## Next action
 
 ## Worklog
-
-## Child items
