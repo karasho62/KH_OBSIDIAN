@@ -7,40 +7,35 @@ const { spawnSync } = require("child_process");
 let _Notice = null;
 let _Setting = null;
 let _Modal = null;
-let _APILoaded = false;
-let _APIFailed = false;
 
-/**
- * Lazy-load obsidian APIs once. Returns true if available.
- */
-function ensureObsidianAPI() {
-  if (_APILoaded) return true;
-  if (_APIFailed) return false;
-  try {
-    const obs = require("obsidian") || {};
-    _Notice = obs.Notice;
-    _Setting = obs.Setting;
-    _Modal = obs.Modal;
-    _APILoaded = true;
-    return true;
-  } catch {
-    _APIFailed = true;
-    return false;
-  }
-}
 function getNotice() {
-  return ensureObsidianAPI() ? _Notice : null;
+  if (_Notice) return _Notice;
+  try { _Notice = (require("obsidian") || {}).Notice || null; } catch { _Notice = null; }
+  return _Notice;
 }
+
 function notify(message, duration = 8000) {
   const Notice = getNotice();
-  if (Notice) {
-    new Notice(message, duration);
-  } else {
-    console.log(`[workload_intake] ${message}`);
-  }
+  if (Notice) { new Notice(message, duration); } else { console.log(`[workload_intake] ${message}`); }
 }
 
-// ===== Constants =====
+// Grab obsidian APIs from tp.obsidian (most reliable in Templater eval context) or fallback to require.
+function getObsidianApi(tp) {
+  if (_Modal && _Setting) return { Modal: _Modal, Setting: _Setting };
+  if (tp?.obsidian?.Modal && tp?.obsidian?.Setting) {
+    _Modal = tp.obsidian.Modal;
+    _Setting = tp.obsidian.Setting;
+    return { Modal: _Modal, Setting: _Setting };
+  }
+  try {
+    const obs = require("obsidian") || {};
+    _Modal = obs.Modal;
+    _Setting = obs.Setting;
+    return { Modal: _Modal, Setting: _Setting };
+  } catch {
+    return null;
+  }
+}
 
 const ROOT_RELATIVE = path.join("HYA", "Workload");
 
@@ -413,7 +408,8 @@ const FORM_CONFIGS = {
  * Falls back to legacy individual prompts if obsidian APIs are unavailable.
  */
 async function showFormModal(tp, config, current) {
-  if (!ensureObsidianAPI() || !_Setting) return null;
+  const api = getObsidianApi(tp);
+  if (!api || !api.Setting) return null;
 
   const isUpdate = !!current;
   const title = config.title;
