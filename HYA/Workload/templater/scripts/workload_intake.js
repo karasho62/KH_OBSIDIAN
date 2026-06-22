@@ -5,16 +5,31 @@ const { spawnSync } = require("child_process");
 // ===== Templater-safe deferred obsidian imports =====
 
 let _Notice = null;
-let _NoticeResolved = false;
-function getNotice() {
-  if (_NoticeResolved) return _Notice;
-  _NoticeResolved = true;
+let _Setting = null;
+let _Modal = null;
+let _APILoaded = false;
+let _APIFailed = false;
+
+/**
+ * Lazy-load obsidian APIs once. Returns true if available.
+ */
+function ensureObsidianAPI() {
+  if (_APILoaded) return true;
+  if (_APIFailed) return false;
   try {
-    _Notice = (require("obsidian") || {}).Notice || null;
+    const obs = require("obsidian") || {};
+    _Notice = obs.Notice;
+    _Setting = obs.Setting;
+    _Modal = obs.Modal;
+    _APILoaded = true;
+    return true;
   } catch {
-    _Notice = null;
+    _APIFailed = true;
+    return false;
   }
-  return _Notice;
+}
+function getNotice() {
+  return ensureObsidianAPI() ? _Notice : null;
 }
 function notify(message, duration = 8000) {
   const Notice = getNotice();
@@ -28,39 +43,8 @@ function notify(message, duration = 8000) {
 // ===== Constants =====
 
 const ROOT_RELATIVE = path.join("HYA", "Workload");
-const TASK_FIELDS = [
-  ["title", "Task title"],
-  ["priority", "Priority"],
-  ["status", "Status"],
-  ["estimated_start_date", "Estimated start date"],
-  ["estimated_end_date", "Estimated end date"],
-  ["actual_start_date", "Actual start date"],
-  ["actual_end_date", "Actual end date"],
-  ["project", "Project"],
-];
-const SUBTASK_FIELDS = [
-  ["task_id", "Parent task ID"],
-  ["title", "Subtask title"],
-  ["category", "Category"],
-  ["priority", "Priority"],
-  ["status", "Status"],
-  ["estimated_start_date", "Estimated start date"],
-  ["estimated_end_date", "Estimated end date"],
-  ["actual_start_date", "Actual start date"],
-  ["actual_end_date", "Actual end date"],
-  ["estimated_hours", "Estimated hours"],
-  ["actual_hours", "Actual hours"],
-  ["related_party", "Related party"],
-  ["progress_percent", "Progress percent"],
-];
-const LOG_FIELDS = [
-  ["subtask_id", "Parent subtask ID"],
-  ["date", "Log date"],
-  ["worktime", "Worktime (hours)"],
-  ["summary", "Summary"],
-];
 
-// ===== Helpers (kept from original) =====
+// ===== Helpers =====
 
 function basePaths() {
   const vaultBase =
@@ -121,21 +105,16 @@ function runPython(scriptName, args) {
       windowsHide: true,
     }
   );
-  if (result.error) {
-    throw result.error;
-  }
+  if (result.error) throw result.error;
   if (result.status !== 0) {
-    const message = (result.stderr || result.stdout || "").trim() || `${scriptName} failed`;
-    throw new Error(message);
+    throw new Error((result.stderr || result.stdout || "").trim() || `${scriptName} failed`);
   }
   return (result.stdout || "").trim();
 }
 
 async function pickYear(tp) {
   const years = availableYears();
-  if (!years.length) {
-    throw new Error("No workload year folders found under HYA/Workload.");
-  }
+  if (!years.length) throw new Error("No workload year folders found under HYA/Workload.");
   const fallback = inferDefaultYear(tp, years);
   return await tp.system.suggester(
     (item) => (item === fallback ? `${item} (default)` : item),
@@ -147,7 +126,7 @@ async function pickYear(tp) {
   );
 }
 
-// --- Legacy individual prompts (kept as fallback) ---
+// --- Legacy individual prompts (fallback) ---
 
 async function promptRequired(tp, label, defaultValue = "") {
   while (true) {
@@ -157,188 +136,70 @@ async function promptRequired(tp, label, defaultValue = "") {
     notify(`${label} is required.`, 4000);
   }
 }
-
 async function promptOptional(tp, label, currentValue = "") {
   const suffix = currentValue ? `\nCurrent: ${currentValue}\nLeave blank to keep current.` : "\nLeave blank to skip.";
   const value = await tp.system.prompt(label + suffix, "", true);
   return String(value ?? "").trim();
 }
-
 async function promptChoice(tp, label, options, defaultValue, allowKeep = false) {
   const items = allowKeep ? ["Keep current", ...options] : options;
   const defaultItem = allowKeep ? "Keep current" : (defaultValue && options.includes(defaultValue) ? defaultValue : options[0]);
-  const picked = await tp.system.suggester(
-    (item) => item,
-    items,
-    true,
-    label,
-    undefined,
-    defaultItem
-  );
+  const picked = await tp.system.suggester((item) => item, items, true, label, undefined, defaultItem);
   if (allowKeep && picked === "Keep current") return "";
   return picked;
 }
 
 function lookupById(year, key, identifier) {
   if (!identifier) return null;
-  const stdout = runPython("workload_lookup.py", [
-    "--base-dir",
-    ROOT_RELATIVE,
-    "--year",
-    year,
-    `--${key}`,
-    identifier,
-    "--json",
-  ]);
+  const stdout = runPython("workload_lookup.py", ["--base-dir", ROOT_RELATIVE, "--year", year, `--${key}`, identifier, "--json"]);
   const payload = JSON.parse(stdout);
   return payload.task || payload.subtask || payload.log || null;
 }
 
 function compactPatch(values) {
-  return Object.fromEntries(
-    Object.entries(values).filter(([, value]) => value !== undefined && value !== null && value !== "")
-  );
+  return Object.fromEntries(Object.entries(values).filter(([, value]) => value !== undefined && value !== null && value !== ""));
 }
 
 function showResult(message) {
   notify(message, 8000);
 }
 
-// ===== Batch Input (one multi-line modal for all fields) =====
+// ===== HTML Form Modal — native Obsidian form =====
 
 /**
- * Open an Obsidian Modal with a multi-line textarea.
- * Returns the textarea content, or null if cancelled.
+ * Field definition: { key, label, type, options?, required?, placeholder?, current? }
+ *   type: "text" | "select" | "date" | "number"
  */
-async function showBatchModal(tp, title, initialText) {
-  let ModalClass;
-  try {
-    ModalClass = tp?.obsidian?.Modal || (require("obsidian") || {}).Modal;
-  } catch {}
-
-  if (!ModalClass) {
-    // Fallback: old-style individual prompts will be used
-    return null;
-  }
-
-  return new Promise((resolve) => {
-    const modal = new ModalClass(app);
-
-    modal.onOpen = () => {
-      const { contentEl } = modal;
-      contentEl.empty();
-
-      contentEl.createEl("h3", { text: title });
-
-      const textarea = contentEl.createEl("textarea");
-      textarea.value = initialText;
-      textarea.style.width = "100%";
-      textarea.style.minHeight = "400px";
-      textarea.style.fontFamily = "var(--font-monospace)";
-      textarea.style.fontSize = "13px";
-      textarea.style.padding = "8px";
-
-      contentEl.createEl("br");
-
-      const cancelBtn = contentEl.createEl("button", { text: "Cancel" });
-      cancelBtn.style.marginRight = "8px";
-      cancelBtn.addEventListener("click", () => {
-        modal.result = null;
-        modal.close();
-      });
-
-      const submitBtn = contentEl.createEl("button", {
-        text: "Submit",
-        cls: "mod-cta",
-      });
-      submitBtn.addEventListener("click", () => {
-        modal.result = textarea.value;
-        modal.close();
-      });
-    };
-
-    modal.onClose = () => {
-      modal.contentEl.empty();
-      resolve(modal.result);
-    };
-
-    modal.open();
-  });
-}
-
-/**
- * Parse key=value pairs from multi-line text.
- * Supports quoted values: title="My Task Title"
- * Lines starting with # are treated as comments.
- */
-function parseKvPairs(text) {
-  const result = {};
-  if (!text) return result;
-
-  for (const rawLine of text.split("\n")) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("#")) continue;
-
-    const match = line.match(/^([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*(.*?)$/);
-    if (!match) continue;
-
-    const key = match[1].toLowerCase();
-    let value = match[2].trim();
-
-    // Strip surrounding matching quotes
-    if (
-      (value.startsWith('"') && value.endsWith('"')) ||
-      (value.startsWith("'") && value.endsWith("'"))
-    ) {
-      value = value.slice(1, -1).trim();
-    }
-
-    if (value) result[key] = value;
-  }
-  return result;
-}
-
-// --- Batch entity configuration ---
-
-const BATCH_CONFIG = {
+const FORM_CONFIGS = {
   task: {
     create: {
       title: "Create Task",
       script: "workload_upsert_task.py",
       fields: [
-        ["id", "Task ID *"],
-        ["title", "Title *"],
-        ["priority", "Priority * (High|Medium|Low)"],
-        ["status", "Status * (Planning|In Progress|Completed)"],
-        ["start", "Est. start * (YYYY-MM-DD)"],
-        ["end", "Est. end * (YYYY-MM-DD)"],
-        ["actual_start", "Actual start (YYYY-MM-DD)"],
-        ["actual_end", "Actual end (YYYY-MM-DD)"],
-        ["project", "Project *"],
+        { key: "id", label: "Task ID", type: "text", required: true, placeholder: "e.g. TASK-101" },
+        { key: "title", label: "Title", type: "text", required: true, placeholder: "e.g. Build login page" },
+        { key: "priority", label: "Priority", type: "select", required: true, options: ["High", "Medium", "Low"] },
+        { key: "status", label: "Status", type: "select", required: true, options: ["Planning", "In Progress", "Completed"] },
+        { key: "start", label: "Est. start date", type: "date", required: true },
+        { key: "end", label: "Est. end date", type: "date", required: true },
+        { key: "actual_start", label: "Actual start date", type: "date" },
+        { key: "actual_end", label: "Actual end date", type: "date" },
+        { key: "project", label: "Project", type: "text", required: true, placeholder: "e.g. KH App" },
       ],
       required: ["id", "title", "priority", "status", "start", "end", "project"],
       map(kv) {
         return {
-          task_id: kv.id,
-          title: kv.title,
-          priority: kv.priority,
-          status: kv.status,
-          estimated_start_date: kv.start,
-          estimated_end_date: kv.end,
-          actual_start_date: kv.actual_start || "",
-          actual_end_date: kv.actual_end || "",
+          task_id: kv.id, title: kv.title, priority: kv.priority, status: kv.status,
+          estimated_start_date: kv.start, estimated_end_date: kv.end,
+          actual_start_date: kv.actual_start || "", actual_end_date: kv.actual_end || "",
           project: kv.project,
         };
       },
       buildArgs(record, year) {
         return [
-          "--base-dir", ROOT_RELATIVE,
-          "--year", year,
-          "--mode", "create",
-          "--id", record.task_id,
-          "--title", record.title,
-          "--priority", record.priority,
-          "--status", record.status,
+          "--base-dir", ROOT_RELATIVE, "--year", year, "--mode", "create",
+          "--id", record.task_id, "--title", record.title,
+          "--priority", record.priority, "--status", record.status,
           "--estimated-start-date", record.estimated_start_date,
           "--estimated-end-date", record.estimated_end_date,
           "--project", record.project,
@@ -347,26 +208,19 @@ const BATCH_CONFIG = {
           "--json",
         ];
       },
-      example: `id=TASK-123
-title=Build login page
-priority=High
-status=Planning
-start=2025-03-01
-end=2025-03-15
-project=KH App`,
     },
     update: {
       title: "Update Task",
       script: "workload_upsert_task.py",
       fields: [
-        ["title", "Title"],
-        ["priority", "Priority (High|Medium|Low)"],
-        ["status", "Status (Planning|In Progress|Completed)"],
-        ["start", "Est. start (YYYY-MM-DD)"],
-        ["end", "Est. end (YYYY-MM-DD)"],
-        ["actual_start", "Actual start (YYYY-MM-DD)"],
-        ["actual_end", "Actual end (YYYY-MM-DD)"],
-        ["project", "Project"],
+        { key: "title", label: "Title", type: "text", placeholder: "Leave blank to keep current" },
+        { key: "priority", label: "Priority", type: "select", options: ["", "High", "Medium", "Low"] },
+        { key: "status", label: "Status", type: "select", options: ["", "Planning", "In Progress", "Completed"] },
+        { key: "start", label: "Est. start date", type: "date", placeholder: "Leave blank to keep current" },
+        { key: "end", label: "Est. end date", type: "date", placeholder: "Leave blank to keep current" },
+        { key: "actual_start", label: "Actual start date", type: "date" },
+        { key: "actual_end", label: "Actual end date", type: "date" },
+        { key: "project", label: "Project", type: "text", placeholder: "Leave blank to keep current" },
       ],
       required: [],
       map(kv) {
@@ -394,8 +248,6 @@ project=KH App`,
         a.push("--json");
         return a;
       },
-      example: `status=In Progress
-priority=High`,
     },
   },
   subtask: {
@@ -403,51 +255,38 @@ priority=High`,
       title: "Create Subtask",
       script: "workload_upsert_subtask.py",
       fields: [
-        ["id", "Subtask ID *"],
-        ["parent", "Parent task ID *"],
-        ["title", "Title *"],
-        ["category", "Category *"],
-        ["priority", "Priority * (High|Medium|Low)"],
-        ["status", "Status * (Planning|In Progress|Completed)"],
-        ["start", "Est. start * (YYYY-MM-DD)"],
-        ["end", "Est. end * (YYYY-MM-DD)"],
-        ["actual_start", "Actual start (YYYY-MM-DD)"],
-        ["actual_end", "Actual end (YYYY-MM-DD)"],
-        ["hours", "Est. hours *"],
-        ["actual_hours", "Actual hours"],
-        ["related", "Related party * (e.g. [Ops,QA])"],
-        ["progress", "Progress % *"],
+        { key: "id", label: "Subtask ID", type: "text", required: true, placeholder: "e.g. SUB-001" },
+        { key: "parent", label: "Parent task ID", type: "text", required: true, placeholder: "e.g. TASK-123" },
+        { key: "title", label: "Title", type: "text", required: true, placeholder: "e.g. Design login page UI" },
+        { key: "category", label: "Category", type: "text", required: true, placeholder: "e.g. Design" },
+        { key: "priority", label: "Priority", type: "select", required: true, options: ["High", "Medium", "Low"] },
+        { key: "status", label: "Status", type: "select", required: true, options: ["Planning", "In Progress", "Completed"] },
+        { key: "start", label: "Est. start date", type: "date", required: true },
+        { key: "end", label: "Est. end date", type: "date", required: true },
+        { key: "actual_start", label: "Actual start date", type: "date" },
+        { key: "actual_end", label: "Actual end date", type: "date" },
+        { key: "hours", label: "Est. hours", type: "number", required: true, placeholder: "e.g. 16" },
+        { key: "actual_hours", label: "Actual hours", type: "number", placeholder: "e.g. 14.5" },
+        { key: "related", label: "Related party", type: "text", required: true, placeholder: "e.g. [Ops,QA]" },
+        { key: "progress", label: "Progress %", type: "number", required: true, placeholder: "0" },
       ],
       required: ["id", "parent", "title", "category", "priority", "status", "start", "end", "hours", "related", "progress"],
       map(kv) {
         return {
-          subtask_id: kv.id,
-          task_id: kv.parent,
-          title: kv.title,
-          category: kv.category,
-          priority: kv.priority,
-          status: kv.status,
-          estimated_start_date: kv.start,
-          estimated_end_date: kv.end,
-          actual_start_date: kv.actual_start || "",
-          actual_end_date: kv.actual_end || "",
-          estimated_hours: kv.hours,
-          actual_hours: kv.actual_hours || "",
-          related_party: kv.related,
-          progress_percent: kv.progress,
+          subtask_id: kv.id, task_id: kv.parent, title: kv.title, category: kv.category,
+          priority: kv.priority, status: kv.status,
+          estimated_start_date: kv.start, estimated_end_date: kv.end,
+          actual_start_date: kv.actual_start || "", actual_end_date: kv.actual_end || "",
+          estimated_hours: kv.hours, actual_hours: kv.actual_hours || "",
+          related_party: kv.related, progress_percent: kv.progress,
         };
       },
       buildArgs(record, year) {
         return [
-          "--base-dir", ROOT_RELATIVE,
-          "--year", year,
-          "--mode", "create",
-          "--id", record.subtask_id,
-          "--task-id", record.task_id,
-          "--title", record.title,
-          "--category", record.category,
-          "--priority", record.priority,
-          "--status", record.status,
+          "--base-dir", ROOT_RELATIVE, "--year", year, "--mode", "create",
+          "--id", record.subtask_id, "--task-id", record.task_id,
+          "--title", record.title, "--category", record.category,
+          "--priority", record.priority, "--status", record.status,
           "--estimated-start-date", record.estimated_start_date,
           "--estimated-end-date", record.estimated_end_date,
           "--estimated-hours", record.estimated_hours,
@@ -459,35 +298,24 @@ priority=High`,
           "--json",
         ];
       },
-      example: `id=SUB-001
-parent=TASK-123
-title=Design login page UI
-category=Design
-priority=High
-status=Planning
-start=2025-03-01
-end=2025-03-05
-hours=16
-related=[Design]
-progress=0`,
     },
     update: {
       title: "Update Subtask",
       script: "workload_upsert_subtask.py",
       fields: [
-        ["parent", "Parent task ID"],
-        ["title", "Title"],
-        ["category", "Category"],
-        ["priority", "Priority (High|Medium|Low)"],
-        ["status", "Status (Planning|In Progress|Completed)"],
-        ["start", "Est. start (YYYY-MM-DD)"],
-        ["end", "Est. end (YYYY-MM-DD)"],
-        ["actual_start", "Actual start (YYYY-MM-DD)"],
-        ["actual_end", "Actual end (YYYY-MM-DD)"],
-        ["hours", "Est. hours"],
-        ["actual_hours", "Actual hours"],
-        ["related", "Related party"],
-        ["progress", "Progress %"],
+        { key: "parent", label: "Parent task ID", type: "text", placeholder: "Leave blank to keep current" },
+        { key: "title", label: "Title", type: "text", placeholder: "Leave blank to keep current" },
+        { key: "category", label: "Category", type: "text", placeholder: "Leave blank to keep current" },
+        { key: "priority", label: "Priority", type: "select", options: ["", "High", "Medium", "Low"] },
+        { key: "status", label: "Status", type: "select", options: ["", "Planning", "In Progress", "Completed"] },
+        { key: "start", label: "Est. start date", type: "date" },
+        { key: "end", label: "Est. end date", type: "date" },
+        { key: "actual_start", label: "Actual start date", type: "date" },
+        { key: "actual_end", label: "Actual end date", type: "date" },
+        { key: "hours", label: "Est. hours", type: "number", placeholder: "Leave blank to keep current" },
+        { key: "actual_hours", label: "Actual hours", type: "number", placeholder: "Leave blank to keep current" },
+        { key: "related", label: "Related party", type: "text", placeholder: "e.g. [Ops,QA]" },
+        { key: "progress", label: "Progress %", type: "number", placeholder: "Leave blank to keep current" },
       ],
       required: [],
       map(kv) {
@@ -525,9 +353,6 @@ progress=0`,
         a.push("--json");
         return a;
       },
-      example: `status=In Progress
-actual_start=2025-03-02
-progress=30`,
     },
   },
   log: {
@@ -535,48 +360,32 @@ progress=30`,
       title: "Create Log",
       script: "workload_upsert_log.py",
       fields: [
-        ["id", "Log ID *"],
-        ["parent", "Parent subtask ID *"],
-        ["date", "Date * (YYYY-MM-DD)"],
-        ["hours", "Worktime hours *"],
-        ["summary", "Summary *"],
+        { key: "id", label: "Log ID", type: "text", required: true, placeholder: "e.g. LOG-001" },
+        { key: "parent", label: "Parent subtask ID", type: "text", required: true, placeholder: "e.g. SUB-001" },
+        { key: "date", label: "Date", type: "date", required: true },
+        { key: "hours", label: "Worktime (hours)", type: "number", required: true, placeholder: "e.g. 4" },
+        { key: "summary", label: "Summary", type: "text", required: true, placeholder: "e.g. Designed mockups in Figma" },
       ],
       required: ["id", "parent", "date", "hours", "summary"],
       map(kv) {
-        return {
-          log_id: kv.id,
-          subtask_id: kv.parent,
-          date: kv.date,
-          worktime: kv.hours,
-          summary: kv.summary,
-        };
+        return { log_id: kv.id, subtask_id: kv.parent, date: kv.date, worktime: kv.hours, summary: kv.summary };
       },
       buildArgs(record, year) {
         return [
-          "--base-dir", ROOT_RELATIVE,
-          "--year", year,
-          "--mode", "create",
-          "--id", record.log_id,
-          "--subtask-id", record.subtask_id,
-          "--date", record.date,
-          "--worktime", record.worktime,
-          "--summary", record.summary,
-          "--json",
+          "--base-dir", ROOT_RELATIVE, "--year", year, "--mode", "create",
+          "--id", record.log_id, "--subtask-id", record.subtask_id,
+          "--date", record.date, "--worktime", record.worktime,
+          "--summary", record.summary, "--json",
         ];
       },
-      example: `id=LOG-001
-parent=SUB-001
-date=2025-03-01
-hours=4
-summary=Designed login page mockups in Figma`,
     },
     update: {
       title: "Update Log",
       script: "workload_upsert_log.py",
       fields: [
-        ["date", "Date (YYYY-MM-DD)"],
-        ["hours", "Worktime hours"],
-        ["summary", "Summary"],
+        { key: "date", label: "Date", type: "date" },
+        { key: "hours", label: "Worktime (hours)", type: "number", placeholder: "Leave blank to keep current" },
+        { key: "summary", label: "Summary", type: "text", placeholder: "Leave blank to keep current" },
       ],
       required: [],
       map(kv) {
@@ -594,142 +403,229 @@ summary=Designed login page mockups in Figma`,
         a.push("--json");
         return a;
       },
-      example: `hours=5
-summary=Refined mockups based on feedback`,
     },
   },
 };
 
 /**
- * Build the initial text for the batch modal.
+ * Show an Obsidian modal with HTML form controls (text, select, date, number).
+ * Returns { key: value } object, or null if cancelled.
+ * Falls back to legacy individual prompts if obsidian APIs are unavailable.
  */
-function buildPromptText(config, current) {
+async function showFormModal(tp, config, current) {
+  if (!ensureObsidianAPI() || !_Setting) return null;
+
   const isUpdate = !!current;
-  const lines = [];
+  const title = config.title;
 
-  lines.push("# key=value, one per line. Lines starting with # are ignored.");
-  lines.push("# Blank values will be skipped (for update: the field stays as-is).");
+  return new Promise((resolve) => {
+    const modal = new _Modal(app);
+    const inputs = {};   // { key: TextComponent | DropdownComponent }
+    let errorEl = null;
 
-  if (isUpdate) {
-    lines.push("# Current values shown in # comments below.");
-    lines.push("# ONLY enter the fields you want to change — leave those you want to keep blank.");
-  }
+    modal.onOpen = () => {
+      const { contentEl } = modal;
+      contentEl.empty();
 
-  lines.push("");
+      // Title
+      contentEl.createEl("h3", { text: title, attr: { style: "margin:0 0 16px 0" } });
 
-  for (const [key, label] of config.fields) {
-    const curVal = isUpdate && current ? displayValue(key, current[key]) : null;
-    if (isUpdate) {
-      lines.push(`# ${label}  [current: ${curVal || "(empty)"}]`);
-    } else {
-      lines.push(`# ${label}`);
-    }
-    lines.push(`${key}=`);
-    lines.push("");
-  }
+      // Error area (hidden initially)
+      errorEl = contentEl.createEl("div", { attr: { style: "color:var(--text-error);font-size:13px;margin-bottom:8px;display:none" } });
 
-  lines.push("# ─── Example ───");
-  for (const exampleLine of config.example.split("\n")) {
-    lines.push(`# ${exampleLine}`);
-  }
+      // Form fields
+      for (const field of config.fields) {
+        const defaultValue = isUpdate && current ? displayValue(field.key, current[field.key]) : "";
 
-  return lines.join("\n");
+        const setting = new _Setting(contentEl)
+          .setName(field.label);
+
+        if (field.required) {
+          setting.setDesc("*");
+        }
+
+        if (field.type === "select") {
+          setting.addDropdown((cb) => {
+            for (const opt of field.options) {
+              cb.addOption(opt, opt || "(empty)");
+            }
+            cb.setValue(defaultValue || field.options[0] || "");
+            inputs[field.key] = cb;
+          });
+        } else if (field.type === "date") {
+          setting.addText((cb) => {
+            cb.setPlaceholder("YYYY-MM-DD");
+            if (defaultValue) cb.setValue(defaultValue);
+            inputs[field.key] = cb;
+          });
+        } else if (field.type === "number") {
+          setting.addText((cb) => {
+            cb.setPlaceholder(field.placeholder || "0");
+            if (defaultValue) cb.setValue(defaultValue);
+            cb.inputEl.type = "number";
+            inputs[field.key] = cb;
+          });
+        } else {
+          // text
+          setting.addText((cb) => {
+            cb.setPlaceholder(field.placeholder || "");
+            if (defaultValue) cb.setValue(defaultValue);
+            inputs[field.key] = cb;
+          });
+        }
+      }
+
+      // Button row
+      const btnRow = contentEl.createDiv({ attr: { style: "display:flex;justify-content:flex-end;gap:8px;margin-top:16px" } });
+
+      const cancelBtn = btnRow.createEl("button", { text: "Cancel", attr: { style: "" } });
+      cancelBtn.addEventListener("click", () => {
+        modal.result = null;
+        modal.close();
+      });
+
+      const submitBtn = btnRow.createEl("button", {
+        text: "Submit",
+        cls: "mod-cta",
+      });
+      submitBtn.addEventListener("click", () => {
+        // Collect values
+        const values = {};
+        let hasError = false;
+        const missingFields = [];
+
+        for (const field of config.fields) {
+          const input = inputs[field.key];
+          let value = "";
+
+          if (field.type === "select") {
+            value = input.getValue();
+          } else {
+            value = String(input.getValue() || "").trim();
+          }
+
+          if (value === "" && field.required) {
+            hasError = true;
+            missingFields.push(field.label);
+            continue;
+          }
+
+          if (value !== "") {
+            values[field.key] = value;
+          }
+        }
+
+        if (hasError) {
+          errorEl.innerHTML = "⚠ Required fields: " + missingFields.join(", ");
+          errorEl.style.display = "block";
+          return;
+        }
+
+        // For create: ensure all required keys exist in the values object (even if empty)
+        if (!isUpdate) {
+          for (const field of config.fields) {
+            if (!(field.key in values)) {
+              values[field.key] = "";
+            }
+          }
+        }
+
+        errorEl.style.display = "none";
+        modal.result = values;
+        modal.close();
+      });
+
+      // Allow Enter to submit
+      modal.scope.register([], "Enter", (evt) => {
+        if (evt.target?.tagName === "TEXTAREA") return; // allow newline in textarea
+        submitBtn.click();
+      });
+    };
+
+    modal.onClose = () => {
+      contentEl.empty();
+      resolve(modal.result);
+    };
+
+    modal.open();
+  });
 }
 
 /**
- * Batch create: one modal for all fields, with validation and retry.
+ * Fill current values into a form config for update modals.
  */
+function applyCurrentValues(config, current) {
+  const fields = config.fields.map((f) => ({ ...f }));
+  if (!current) return fields;
+  for (const field of fields) {
+    const cur = current[field.key];
+    if (cur !== undefined && cur !== null && cur !== "") {
+      field.current = displayValue(field.key, cur);
+    }
+  }
+  return fields;
+}
+
+// ===== Batch form operations =====
+
 async function batchCreate(tp, entityName) {
   const year = await pickYear(tp);
-  const config = BATCH_CONFIG[entityName]?.create;
-  if (!config) throw new Error(`No batch config for create_${entityName}`);
+  const config = FORM_CONFIGS[entityName]?.create;
+  if (!config) throw new Error(`No form config for create_${entityName}`);
 
-  let previousInput = "";
-  while (true) {
-    const initialText = previousInput || buildPromptText(config, null);
-    const raw = await showBatchModal(tp, config.title, initialText);
+  // Try the HTML form modal
+  const values = await showFormModal(tp, config, null);
 
-    // Modal returned null → cancelled. Fall back to legacy prompts.
-    if (raw === null) {
-      notify("Batch input cancelled — falling back to individual prompts.", 4000);
-      return await legacyCreate(tp, entityName, year);
-    }
-
-    const kv = parseKvPairs(raw);
-    const record = config.map(kv);
-
-    // Validate required fields
-    const missing = config.required.filter((r) => !record[r]);
-    if (missing.length > 0) {
-      previousInput = raw + `\n# ⚠ Missing: ${missing.join(", ")}. Fix and resubmit.`;
-      continue;
-    }
-
-    try {
-      const args = config.buildArgs(record, year);
-      const output = runPython(config.script, args);
-      const payload = JSON.parse(output);
-      showResult(payload.message);
-      return;
-    } catch (e) {
-      previousInput = raw + `\n# ⚠ Error: ${e.message.trim()}. Fix and resubmit.`;
-      // Loop back with error message appended
-    }
+  // Fallback if modal unavailable
+  if (values === null || values === undefined) {
+    notify("Form modal unavailable — falling back to individual prompts.", 4000);
+    return await legacyCreate(tp, entityName, year);
   }
+
+  const record = config.map(values);
+  const args = config.buildArgs(record, year);
+  const output = runPython(config.script, args);
+  const payload = JSON.parse(output);
+  showResult(payload.message);
 }
 
-/**
- * Batch update: look up current record, then one modal for fields to change.
- */
 async function batchUpdate(tp, entityName, lookupKey) {
   const year = await pickYear(tp);
   const identifier = await promptRequired(tp, `${entityName} ID to update`);
   const current = lookupById(year, lookupKey, identifier);
   if (!current) throw new Error(`${entityName} ${identifier} not found.`);
 
-  const config = BATCH_CONFIG[entityName]?.update;
-  if (!config) throw new Error(`No batch config for update_${entityName}`);
+  const config = FORM_CONFIGS[entityName]?.update;
+  if (!config) throw new Error(`No form config for update_${entityName}`);
 
-  let previousInput = "";
-  while (true) {
-    const initialText = previousInput || buildPromptText(config, current);
-    const raw = await showBatchModal(tp, config.title, initialText);
+  const values = await showFormModal(tp, config, current);
 
-    if (raw === null) {
-      notify("Batch update cancelled — falling back to individual prompts.", 4000);
-      return await legacyUpdate(tp, entityName, year, identifier, lookupKey, current);
-    }
-
-    const kv = parseKvPairs(raw);
-    if (Object.keys(kv).length === 0) {
-      showResult("No changes submitted.");
-      return;
-    }
-
-    const record = config.map(kv);
-    const args = config.buildArgs(record, year);
-    // Prepend identifier (shared by all update scripts)
-    args.splice(2, 0, "--id", identifier);
-
-    try {
-      const output = runPython(config.script, args);
-      const payload = JSON.parse(output);
-      showResult(payload.message);
-      return;
-    } catch (e) {
-      previousInput = raw + `\n# ⚠ Error: ${e.message.trim()}. Fix and resubmit.`;
-    }
+  if (values === null || values === undefined) {
+    notify("Form modal unavailable — falling back to individual prompts.", 4000);
+    return await legacyUpdate(tp, entityName, year, identifier, lookupKey, current);
   }
+
+  if (Object.keys(values).length === 0) {
+    showResult("No changes submitted.");
+    return;
+  }
+
+  const record = config.map(values);
+  const args = config.buildArgs(record, year);
+  args.splice(2, 0, "--id", identifier);
+
+  const output = runPython(config.script, args);
+  const payload = JSON.parse(output);
+  showResult(payload.message);
 }
 
-// ===== Legacy individual-prompt actions (fallback when modal unavailable) =====
+// ===== Legacy individual-prompt actions (fallback) =====
 
 async function legacyCreate(tp, entityName, year) {
   if (entityName === "task") return await legacyCreateTask(tp, year);
   if (entityName === "subtask") return await legacyCreateSubtask(tp, year);
   if (entityName === "log") return await legacyCreateLog(tp, year);
 }
-
 async function legacyUpdate(tp, entityName, year, identifier, lookupKey, current) {
   if (entityName === "task") return await legacyUpdateTask(tp, year, identifier, current);
   if (entityName === "subtask") return await legacyUpdateSubtask(tp, year, identifier, current);
@@ -746,37 +642,18 @@ async function legacyCreateTask(tp, year) {
   const actualStart = await tp.system.prompt("Actual start date (YYYY-MM-DD, optional)", "", true);
   const actualEnd = await tp.system.prompt("Actual end date (YYYY-MM-DD, optional)", "", true);
   const project = await promptRequired(tp, "Project");
-
-  const payload = JSON.parse(
-    runPython("workload_upsert_task.py", [
-      "--base-dir", ROOT_RELATIVE,
-      "--year", year,
-      "--mode", "create",
-      "--id", identifier,
-      "--title", title,
-      "--priority", priority,
-      "--status", status,
-      "--estimated-start-date", estimatedStart,
-      "--estimated-end-date", estimatedEnd,
-      "--project", project,
-      ...(String(actualStart || "").trim() ? ["--actual-start-date", String(actualStart).trim()] : []),
-      ...(String(actualEnd || "").trim() ? ["--actual-end-date", String(actualEnd).trim()] : []),
-      "--json",
-    ])
-  );
+  const payload = JSON.parse(runPython("workload_upsert_task.py", ["--base-dir", ROOT_RELATIVE, "--year", year, "--mode", "create", "--id", identifier, "--title", title, "--priority", priority, "--status", status, "--estimated-start-date", estimatedStart, "--estimated-end-date", estimatedEnd, "--project", project, ...(String(actualStart || "").trim() ? ["--actual-start-date", String(actualStart).trim()] : []), ...(String(actualEnd || "").trim() ? ["--actual-end-date", String(actualEnd).trim()] : []), "--json"]));
   showResult(payload.message);
 }
-
 async function legacyUpdateTask(tp, year, identifier, current) {
   const title = await promptOptional(tp, "Task title", displayValue("title", current.title));
   const priority = await promptChoice(tp, `Priority\nCurrent: ${displayValue("priority", current.priority)}`, ["High", "Medium", "Low"], current.priority, true);
   const status = await promptChoice(tp, `Status\nCurrent: ${displayValue("status", current.status)}`, ["Planning", "In Progress", "Completed"], current.status, true);
-  const estimatedStart = await promptOptional(tp, "Estimated start date (YYYY-MM-DD)", displayValue("estimated_start_date", current.estimated_start_date));
-  const estimatedEnd = await promptOptional(tp, "Estimated end date (YYYY-MM-DD)", displayValue("estimated_end_date", current.estimated_end_date));
+  const estimatedStart = await promptOptional(tp, "Est. start date (YYYY-MM-DD)", displayValue("estimated_start_date", current.estimated_start_date));
+  const estimatedEnd = await promptOptional(tp, "Est. end date (YYYY-MM-DD)", displayValue("estimated_end_date", current.estimated_end_date));
   const actualStart = await promptOptional(tp, "Actual start date (YYYY-MM-DD)", displayValue("actual_start_date", current.actual_start_date));
   const actualEnd = await promptOptional(tp, "Actual end date (YYYY-MM-DD)", displayValue("actual_end_date", current.actual_end_date));
   const project = await promptOptional(tp, "Project", displayValue("project", current.project));
-
   const patch = compactPatch({ title, priority, status, estimatedStart, estimatedEnd, actualStart, actualEnd, project });
   const args = ["--base-dir", ROOT_RELATIVE, "--year", year, "--mode", "update", "--id", identifier];
   if (patch.title) args.push("--title", patch.title);
@@ -788,7 +665,6 @@ async function legacyUpdateTask(tp, year, identifier, current) {
   if (patch.actualEnd) args.push("--actual-end-date", patch.actualEnd);
   if (patch.project) args.push("--project", patch.project);
   args.push("--json");
-
   const payload = JSON.parse(runPython("workload_upsert_task.py", args));
   showResult(payload.message);
 }
@@ -808,47 +684,23 @@ async function legacyCreateSubtask(tp, year) {
   const actualHours = await tp.system.prompt("Actual hours (optional)", "", true);
   const relatedParty = await promptRequired(tp, "Related party (example: [Ops,QA])");
   const progressPercent = await promptRequired(tp, "Progress percent", "0");
-
-  const payload = JSON.parse(
-    runPython("workload_upsert_subtask.py", [
-      "--base-dir", ROOT_RELATIVE,
-      "--year", year,
-      "--mode", "create",
-      "--id", identifier,
-      "--task-id", taskId,
-      "--title", title,
-      "--category", category,
-      "--priority", priority,
-      "--status", status,
-      "--estimated-start-date", estimatedStart,
-      "--estimated-end-date", estimatedEnd,
-      "--estimated-hours", estimatedHours,
-      "--related-party", relatedParty,
-      "--progress-percent", progressPercent,
-      ...(String(actualStart || "").trim() ? ["--actual-start-date", String(actualStart).trim()] : []),
-      ...(String(actualEnd || "").trim() ? ["--actual-end-date", String(actualEnd).trim()] : []),
-      ...(String(actualHours || "").trim() ? ["--actual-hours", String(actualHours).trim()] : []),
-      "--json",
-    ])
-  );
+  const payload = JSON.parse(runPython("workload_upsert_subtask.py", ["--base-dir", ROOT_RELATIVE, "--year", year, "--mode", "create", "--id", identifier, "--task-id", taskId, "--title", title, "--category", category, "--priority", priority, "--status", status, "--estimated-start-date", estimatedStart, "--estimated-end-date", estimatedEnd, "--estimated-hours", estimatedHours, "--related-party", relatedParty, "--progress-percent", progressPercent, ...(String(actualStart || "").trim() ? ["--actual-start-date", String(actualStart).trim()] : []), ...(String(actualEnd || "").trim() ? ["--actual-end-date", String(actualEnd).trim()] : []), ...(String(actualHours || "").trim() ? ["--actual-hours", String(actualHours).trim()] : []), "--json"]));
   showResult(payload.message);
 }
-
 async function legacyUpdateSubtask(tp, year, identifier, current) {
   const taskId = await promptOptional(tp, "Parent task ID", displayValue("task_id", current.task_id));
   const title = await promptOptional(tp, "Subtask title", displayValue("title", current.title));
   const category = await promptOptional(tp, "Category", displayValue("category", current.category));
   const priority = await promptChoice(tp, `Priority\nCurrent: ${displayValue("priority", current.priority)}`, ["High", "Medium", "Low"], current.priority, true);
   const status = await promptChoice(tp, `Status\nCurrent: ${displayValue("status", current.status)}`, ["Planning", "In Progress", "Completed"], current.status, true);
-  const estimatedStart = await promptOptional(tp, "Estimated start date (YYYY-MM-DD)", displayValue("estimated_start_date", current.estimated_start_date));
-  const estimatedEnd = await promptOptional(tp, "Estimated end date (YYYY-MM-DD)", displayValue("estimated_end_date", current.estimated_end_date));
+  const estimatedStart = await promptOptional(tp, "Est. start date (YYYY-MM-DD)", displayValue("estimated_start_date", current.estimated_start_date));
+  const estimatedEnd = await promptOptional(tp, "Est. end date (YYYY-MM-DD)", displayValue("estimated_end_date", current.estimated_end_date));
   const actualStart = await promptOptional(tp, "Actual start date (YYYY-MM-DD)", displayValue("actual_start_date", current.actual_start_date));
   const actualEnd = await promptOptional(tp, "Actual end date (YYYY-MM-DD)", displayValue("actual_end_date", current.actual_end_date));
   const estimatedHours = await promptOptional(tp, "Estimated hours", displayValue("estimated_hours", current.estimated_hours));
   const actualHours = await promptOptional(tp, "Actual hours", displayValue("actual_hours", current.actual_hours));
   const relatedParty = await promptOptional(tp, "Related party", displayValue("related_party", current.related_party));
   const progressPercent = await promptOptional(tp, "Progress percent", displayValue("progress_percent", current.progress_percent));
-
   const patch = compactPatch({ taskId, title, category, priority, status, estimatedStart, estimatedEnd, actualStart, actualEnd, estimatedHours, actualHours, relatedParty, progressPercent });
   const args = ["--base-dir", ROOT_RELATIVE, "--year", year, "--mode", "update", "--id", identifier];
   if (patch.taskId) args.push("--task-id", patch.taskId);
@@ -865,7 +717,6 @@ async function legacyUpdateSubtask(tp, year, identifier, current) {
   if (patch.relatedParty) args.push("--related-party", patch.relatedParty);
   if (patch.progressPercent) args.push("--progress-percent", patch.progressPercent);
   args.push("--json");
-
   const payload = JSON.parse(runPython("workload_upsert_subtask.py", args));
   showResult(payload.message);
 }
@@ -876,52 +727,34 @@ async function legacyCreateLog(tp, year) {
   const logDate = await promptRequired(tp, "Log date (YYYY-MM-DD)", tp.date.now("YYYY-MM-DD"));
   const worktime = await promptRequired(tp, "Worktime (hours)");
   const summary = await promptRequired(tp, "Summary");
-
-  const payload = JSON.parse(
-    runPython("workload_upsert_log.py", [
-      "--base-dir", ROOT_RELATIVE,
-      "--year", year,
-      "--mode", "create",
-      "--id", identifier,
-      "--subtask-id", subtaskId,
-      "--date", logDate,
-      "--worktime", worktime,
-      "--summary", summary,
-      "--json",
-    ])
-  );
+  const payload = JSON.parse(runPython("workload_upsert_log.py", ["--base-dir", ROOT_RELATIVE, "--year", year, "--mode", "create", "--id", identifier, "--subtask-id", subtaskId, "--date", logDate, "--worktime", worktime, "--summary", summary, "--json"]));
   showResult(payload.message);
 }
-
 async function legacyUpdateLog(tp, year, identifier, current) {
   const logDate = await promptOptional(tp, "Log date (YYYY-MM-DD)", displayValue("date", current.date));
   const worktime = await promptOptional(tp, "Worktime (hours)", displayValue("worktime", current.worktime));
   const summary = await promptOptional(tp, "Summary", displayValue("summary", current.summary));
-
   const args = ["--base-dir", ROOT_RELATIVE, "--year", year, "--mode", "update", "--id", identifier];
   if (logDate) args.push("--date", logDate);
   if (worktime) args.push("--worktime", worktime);
   if (summary) args.push("--summary", summary);
   args.push("--json");
-
   const payload = JSON.parse(runPython("workload_upsert_log.py", args));
   showResult(payload.message);
 }
 
-// ===== Try batch, fall back to legacy =====
+// ===== Run =====
 
 async function runAction(action, tp) {
   try {
     await action(tp);
   } catch (error) {
-    const message = String(error?.message || error || "Unknown workload intake error");
-    notify(message, 10000);
+    notify(String(error?.message || error || "Unknown workload intake error"), 10000);
     throw error;
   }
 }
 
 module.exports = {
-  // --- Primary entry points (batch mode, falls back to legacy) ---
   async create_task(tp) {
     await runAction(() => batchCreate(tp, "task"), tp);
     return "";
