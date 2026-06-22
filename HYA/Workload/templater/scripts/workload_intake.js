@@ -121,6 +121,71 @@ async function pickYear(tp) {
   );
 }
 
+// ===== Cascade picker helpers (update only — pick by attributes, not ID) =====
+
+function runListPython(type, year, parentId) {
+  const args = ["--base-dir", ROOT_RELATIVE, "--year", year, "--type", type, "--json"];
+  if (type === "subtasks" && parentId) args.push("--task-id", parentId);
+  if (type === "logs" && parentId) args.push("--subtask-id", parentId);
+  const stdout = runPython("workload_list.py", args);
+  return JSON.parse(stdout);
+}
+
+function formatItem(item) {
+  if (item.project) return `${item.id}  ${item.title}  [${item.project}]`;
+  if (item.category) return `${item.id}  ${item.title}  (${item.category})`;
+  if (item.summary) {
+    const s = item.summary.length > 60 ? item.summary.slice(0, 57) + "..." : item.summary;
+    return `${item.id}  ${item.date}  ${s}`;
+  }
+  return item.id + "  " + (item.title || "");
+}
+
+async function pickTask(tp, year) {
+  const tasks = runListPython("tasks", year);
+  if (!tasks.length) throw new Error("No tasks found for " + year);
+  const picked = await tp.system.suggester(
+    (item) => formatItem(item),
+    tasks,
+    true,
+    "Select task to update",
+    undefined,
+    tasks[0]
+  );
+  if (!picked) throw new Error("Task selection cancelled.");
+  return picked;
+}
+
+async function pickSubtask(tp, year, taskId) {
+  const subtasks = runListPython("subtasks", year, taskId);
+  if (!subtasks.length) throw new Error("No subtasks found for task " + taskId);
+  const picked = await tp.system.suggester(
+    (item) => formatItem(item),
+    subtasks,
+    true,
+    "Select subtask to update",
+    undefined,
+    subtasks[0]
+  );
+  if (!picked) throw new Error("Subtask selection cancelled.");
+  return picked;
+}
+
+async function pickLog(tp, year, subtaskId) {
+  const logs = runListPython("logs", year, subtaskId);
+  if (!logs.length) throw new Error("No logs found for subtask " + subtaskId);
+  const picked = await tp.system.suggester(
+    (item) => formatItem(item),
+    logs,
+    true,
+    "Select log to update",
+    undefined,
+    logs[0]
+  );
+  if (!picked) throw new Error("Log selection cancelled.");
+  return picked;
+}
+
 // --- Legacy individual prompts (fallback) ---
 
 async function promptRequired(tp, label, defaultValue = "") {
@@ -585,20 +650,41 @@ async function batchCreate(tp, entityName) {
   showResult(payload.message);
 }
 
-async function batchUpdate(tp, entityName, lookupKey) {
+async function batchUpdate(tp, entityName) {
   const year = await pickYear(tp);
-  const identifier = await promptRequired(tp, `${entityName} ID to update`);
-  const current = lookupById(year, lookupKey, identifier);
-  if (!current) throw new Error(`${entityName} ${identifier} not found.`);
 
-  const config = FORM_CONFIGS[entityName]?.update;
+  let identifier, current, config;
+
+  if (entityName === "task") {
+    const task = await pickTask(tp, year);
+    identifier = task.id;
+    current = lookupById(year, "task-id", identifier);
+    config = FORM_CONFIGS.task.update;
+  } else if (entityName === "subtask") {
+    const task = await pickTask(tp, year);
+    const subtask = await pickSubtask(tp, year, task.id);
+    identifier = subtask.id;
+    current = lookupById(year, "subtask-id", identifier);
+    config = FORM_CONFIGS.subtask.update;
+  } else if (entityName === "log") {
+    const task = await pickTask(tp, year);
+    const subtask = await pickSubtask(tp, year, task.id);
+    const log = await pickLog(tp, year, subtask.id);
+    identifier = log.id;
+    current = lookupById(year, "log-id", identifier);
+    config = FORM_CONFIGS.log.update;
+  } else {
+    throw new Error("Unknown entity: " + entityName);
+  }
+
+  if (!current) throw new Error(`${entityName} ${identifier} not found.`);
   if (!config) throw new Error(`No form config for update_${entityName}`);
 
   const values = await showFormModal(tp, config, current);
 
   if (values === null || values === undefined) {
     notify("Form modal unavailable — falling back to individual prompts.", 4000);
-    return await legacyUpdate(tp, entityName, year, identifier, lookupKey, current);
+    return await legacyUpdate(tp, entityName, year, identifier, current);
   }
 
   if (Object.keys(values).length === 0) {
@@ -622,7 +708,7 @@ async function legacyCreate(tp, entityName, year) {
   if (entityName === "subtask") return await legacyCreateSubtask(tp, year);
   if (entityName === "log") return await legacyCreateLog(tp, year);
 }
-async function legacyUpdate(tp, entityName, year, identifier, lookupKey, current) {
+async function legacyUpdate(tp, entityName, year, identifier, current) {
   if (entityName === "task") return await legacyUpdateTask(tp, year, identifier, current);
   if (entityName === "subtask") return await legacyUpdateSubtask(tp, year, identifier, current);
   if (entityName === "log") return await legacyUpdateLog(tp, year, identifier, current);
@@ -756,7 +842,7 @@ module.exports = {
     return "";
   },
   async update_task(tp) {
-    await runAction(() => batchUpdate(tp, "task", "task-id"), tp);
+    await runAction(() => batchUpdate(tp, "task"), tp);
     return "";
   },
   async create_subtask(tp) {
@@ -764,7 +850,7 @@ module.exports = {
     return "";
   },
   async update_subtask(tp) {
-    await runAction(() => batchUpdate(tp, "subtask", "subtask-id"), tp);
+    await runAction(() => batchUpdate(tp, "subtask"), tp);
     return "";
   },
   async create_log(tp) {
@@ -772,7 +858,7 @@ module.exports = {
     return "";
   },
   async update_log(tp) {
-    await runAction(() => batchUpdate(tp, "log", "log-id"), tp);
+    await runAction(() => batchUpdate(tp, "log"), tp);
     return "";
   },
 };
