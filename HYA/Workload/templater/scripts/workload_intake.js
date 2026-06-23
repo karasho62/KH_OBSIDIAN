@@ -38,6 +38,7 @@ function getObsidianApi(tp) {
 }
 
 const ROOT_RELATIVE = path.join("HYA", "Workload");
+const FORM_UNAVAILABLE = Symbol("FORM_UNAVAILABLE");
 
 // ===== Helpers =====
 
@@ -141,6 +142,308 @@ function formatItem(item) {
   return item.id + "  " + (item.title || "");
 }
 
+function cloneConfig(config) {
+  return {
+    ...config,
+    fields: (config.fields || []).map((field) => ({ ...field })),
+  };
+}
+
+function groupedIdsBy(items, groupKey) {
+  return (items || []).reduce((groups, item) => {
+    const groupValue = item[groupKey];
+    if (!groupValue) return groups;
+    return {
+      ...groups,
+      [groupValue]: [...(groups[groupValue] || []), item.id],
+    };
+  }, {});
+}
+
+function createYearField(context) {
+  const years = Array.isArray(context.years) ? context.years : [];
+  return {
+    key: "year",
+    label: "Year",
+    type: "select",
+    required: true,
+    options: years,
+    default: context.defaultYear || years[0] || "",
+  };
+}
+
+function allItemsByYear(itemsByYear) {
+  return Object.values(itemsByYear || {}).flat();
+}
+
+function labelsForItems(items) {
+  return Object.fromEntries((items || []).map((item) => [item.id, formatItem(item)]));
+}
+
+function defaultOptions(optionGroups, defaultKey) {
+  return optionGroups?.[defaultKey] || [];
+}
+
+function optionsForField(field, values = {}) {
+  if (!field.dependsOn) return field.options || [];
+  return field.optionGroups?.[values[field.dependsOn]] || [];
+}
+
+function selectedValues(inputs) {
+  return Object.fromEntries(
+    Object.entries(inputs).map(([key, input]) => [key, typeof input.getValue === "function" ? input.getValue() : ""])
+  );
+}
+
+function fillDropdown(field, dropdown, values = {}, preferredValue = "") {
+  const options = optionsForField(field, values);
+  if (typeof dropdown.selectEl.replaceChildren === "function") {
+    dropdown.selectEl.replaceChildren();
+  } else {
+    dropdown.selectEl.innerHTML = "";
+  }
+  for (const opt of options) {
+    const value = typeof opt === "string" ? opt : String(opt?.value || "");
+    const label = typeof opt === "string"
+      ? (field.optionLabels?.[opt] || opt || "(empty)")
+      : String(opt?.label || opt?.value || "(empty)");
+    dropdown.addOption(value, label);
+  }
+  const nextValue = options.includes(preferredValue) ? preferredValue : (options[0] || "");
+  dropdown.setValue(nextValue);
+  return nextValue;
+}
+
+function refreshDependentSelects(fields, inputs, changedKey) {
+  const values = selectedValues(inputs);
+  for (const field of fields) {
+    if (field.type !== "select" || field.dependsOn !== changedKey) continue;
+    const input = inputs[field.key];
+    if (!input) continue;
+    values[field.key] = fillDropdown(field, input, values, input.getValue());
+    refreshDependentSelects(fields, inputs, field.key);
+  }
+}
+
+function yearFromId(id, fallbackYear) {
+  const matched = String(id || "").match(/^(\d{4})/);
+  return matched ? matched[1] : fallbackYear;
+}
+
+function buildCreateContextFromRows({ folderYears, defaultYear, rowsByFolderYear }) {
+  const tasksByYear = {};
+  const subtasksByYear = {};
+
+  for (const folderYear of folderYears || []) {
+    tasksByYear[folderYear] = tasksByYear[folderYear] || [];
+    subtasksByYear[folderYear] = subtasksByYear[folderYear] || [];
+    const rows = rowsByFolderYear?.[folderYear] || {};
+    for (const task of rows.tasks || []) {
+      const year = yearFromId(task.id, folderYear);
+      tasksByYear[year] = [...(tasksByYear[year] || []), task];
+    }
+    for (const subtask of rows.subtasks || []) {
+      const year = yearFromId(subtask.task_id || subtask.id, folderYear);
+      subtasksByYear[year] = [...(subtasksByYear[year] || []), subtask];
+    }
+  }
+
+  const years = [...new Set([...(folderYears || []), ...Object.keys(tasksByYear), ...Object.keys(subtasksByYear)])]
+    .filter(Boolean)
+    .sort();
+
+  return {
+    years,
+    defaultYear: years.includes(defaultYear) ? defaultYear : years[years.length - 1],
+    tasksByYear,
+    subtasksByYear,
+  };
+}
+
+function buildCreateContext(tp) {
+  const folderYears = availableYears();
+  const defaultYear = inferDefaultYear(tp, folderYears);
+  const rowsByFolderYear = Object.fromEntries(folderYears.map((year) => [
+    year,
+    {
+      tasks: runListPython("tasks", year),
+      subtasks: runListPython("subtasks", year),
+    },
+  ]));
+  return buildCreateContextFromRows({ folderYears, defaultYear, rowsByFolderYear });
+}
+
+function createTaskField(context, key = "task", label = "Task") {
+  const tasksByYear = context.tasksByYear || {};
+  const optionGroups = Object.fromEntries(
+    Object.entries(tasksByYear).map(([year, tasks]) => [year, (tasks || []).map((task) => task.id)])
+  );
+  return {
+    key,
+    label,
+    type: "select",
+    required: true,
+    dependsOn: "year",
+    options: defaultOptions(optionGroups, context.defaultYear),
+    optionGroups,
+    optionLabels: labelsForItems(allItemsByYear(tasksByYear)),
+  };
+}
+
+function createSubtaskField(context, key = "parent", label = "Subtask") {
+  const subtasksByYear = context.subtasksByYear || {};
+  const subtasks = allItemsByYear(subtasksByYear);
+  const subtasksByTask = groupedIdsBy(subtasks, "task_id");
+  const defaultTaskId = defaultOptions(createTaskField(context).optionGroups, context.defaultYear)[0] || "";
+  return {
+    key,
+    label,
+    type: "select",
+    required: true,
+    dependsOn: "task",
+    options: defaultOptions(subtasksByTask, defaultTaskId),
+    optionGroups: subtasksByTask,
+    optionLabels: labelsForItems(subtasks),
+  };
+}
+
+function buildRuntimeFormConfig(entityName, mode, context = {}) {
+  const baseConfig = FORM_CONFIGS[entityName]?.[mode];
+  if (!baseConfig) throw new Error(`No form config for ${mode}_${entityName}`);
+
+  const config = cloneConfig(baseConfig);
+
+  if (mode !== "create") return config;
+
+  config.fields = [createYearField(context), ...config.fields];
+
+  if (entityName === "subtask") {
+    const tasksByYear = context.tasksByYear || {};
+    if (!allItemsByYear(tasksByYear).length) {
+      throw new Error("No tasks found for workload years.");
+    }
+
+    const taskField = createTaskField(context, "parent", "Parent task");
+    config.fields = config.fields.map((field) => {
+      if (field.key !== "parent") return field;
+      return { ...field, ...taskField };
+    });
+  } else if (entityName === "log") {
+    const tasksByYear = context.tasksByYear || {};
+    const subtasksByYear = context.subtasksByYear || {};
+    if (!allItemsByYear(tasksByYear).length) {
+      throw new Error("No tasks found for workload years.");
+    }
+    if (!allItemsByYear(subtasksByYear).length) {
+      throw new Error("No subtasks found for workload years.");
+    }
+
+    config.fields = [
+      config.fields[0],
+      createTaskField(context, "task", "Task"),
+      createSubtaskField(context, "parent", "Subtask"),
+      ...config.fields.slice(1),
+    ];
+  }
+
+  return config;
+}
+
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function yearMonthFromDate(year, value) {
+  const matched = String(value || "").match(/^(\d{4})-(\d{1,2})/);
+  if (!matched) return `${year}-01`;
+  return `${matched[1]}-${matched[2].padStart(2, "0")}`;
+}
+
+function nextTaskId(year, estimatedStartDate, tasks = []) {
+  const prefix = yearMonthFromDate(year, estimatedStartDate);
+  const re = new RegExp(`^${escapeRegex(prefix)}-(\\d{3})$`);
+  const max = tasks.reduce((highest, task) => {
+    const matched = String(task.id || "").match(re);
+    return matched ? Math.max(highest, Number(matched[1])) : highest;
+  }, 0);
+  return `${prefix}-${String(max + 1).padStart(3, "0")}`;
+}
+
+function lettersToNumber(value) {
+  return String(value || "").split("").reduce((total, char) => {
+    const code = char.charCodeAt(0);
+    if (code < 65 || code > 90) return total;
+    return total * 26 + (code - 64);
+  }, 0);
+}
+
+function numberToLetters(value) {
+  let n = Number(value);
+  let result = "";
+  while (n > 0) {
+    n -= 1;
+    result = String.fromCharCode(65 + (n % 26)) + result;
+    n = Math.floor(n / 26);
+  }
+  return result || "A";
+}
+
+function nextSubtaskId(taskId, subtasks = []) {
+  const re = new RegExp(`^${escapeRegex(taskId)}-([A-Z]+)$`);
+  const max = subtasks.reduce((highest, subtask) => {
+    const matched = String(subtask.id || "").match(re);
+    return matched ? Math.max(highest, lettersToNumber(matched[1])) : highest;
+  }, 0);
+  return `${taskId}-${numberToLetters(max + 1)}`;
+}
+
+function nextLogId(subtaskId, logs = []) {
+  const re = new RegExp(`^${escapeRegex(subtaskId)}-(\\d{3})$`);
+  const max = logs.reduce((highest, log) => {
+    const matched = String(log.id || "").match(re);
+    return matched ? Math.max(highest, Number(matched[1])) : highest;
+  }, 0);
+  return `${subtaskId}-${String(max + 1).padStart(3, "0")}`;
+}
+
+function withGeneratedCreateId(entityName, record, year, context = {}) {
+  if (entityName === "task") {
+    const tasks = context.tasksByYear?.[year] || context.tasks || runListPython("tasks", year);
+    return {
+      ...record,
+      task_id: nextTaskId(year, record.estimated_start_date, tasks),
+    };
+  }
+
+  if (entityName === "subtask") {
+    const subtasks = runListPython("subtasks", year, record.task_id);
+    return {
+      ...record,
+      subtask_id: nextSubtaskId(record.task_id, subtasks),
+    };
+  }
+
+  if (entityName === "log") {
+    const subtaskId = context.subtask?.id || record.subtask_id;
+    const logs = runListPython("logs", year, subtaskId);
+    return {
+      ...record,
+      subtask_id: subtaskId,
+      log_id: nextLogId(subtaskId, logs),
+    };
+  }
+
+  return record;
+}
+
+function shouldUseLegacyFallback(values) {
+  return values === FORM_UNAVAILABLE;
+}
+
+function wasFormCancelled(values) {
+  return values === null;
+}
+
 async function pickTask(tp, year) {
   const tasks = runListPython("tasks", year);
   if (!tasks.length) throw new Error("No tasks found for " + year);
@@ -236,7 +539,6 @@ const FORM_CONFIGS = {
       title: "Create Task",
       script: "workload_upsert_task.py",
       fields: [
-        { key: "id", label: "Task ID", type: "text", required: true, placeholder: "e.g. TASK-101" },
         { key: "title", label: "Title", type: "text", required: true, placeholder: "e.g. Build login page" },
         { key: "priority", label: "Priority", type: "select", required: true, options: ["High", "Medium", "Low"] },
         { key: "status", label: "Status", type: "select", required: true, options: ["Planning", "In Progress", "Completed"] },
@@ -246,10 +548,10 @@ const FORM_CONFIGS = {
         { key: "actual_end", label: "Actual end date", type: "date" },
         { key: "project", label: "Project", type: "text", required: true, placeholder: "e.g. KH App" },
       ],
-      required: ["id", "title", "priority", "status", "start", "end", "project"],
+      required: ["title", "priority", "status", "start", "end", "project"],
       map(kv) {
         return {
-          task_id: kv.id, title: kv.title, priority: kv.priority, status: kv.status,
+          title: kv.title, priority: kv.priority, status: kv.status,
           estimated_start_date: kv.start, estimated_end_date: kv.end,
           actual_start_date: kv.actual_start || "", actual_end_date: kv.actual_end || "",
           project: kv.project,
@@ -315,7 +617,6 @@ const FORM_CONFIGS = {
       title: "Create Subtask",
       script: "workload_upsert_subtask.py",
       fields: [
-        { key: "id", label: "Subtask ID", type: "text", required: true, placeholder: "e.g. SUB-001" },
         { key: "parent", label: "Parent task ID", type: "text", required: true, placeholder: "e.g. TASK-123" },
         { key: "title", label: "Title", type: "text", required: true, placeholder: "e.g. Design login page UI" },
         { key: "category", label: "Category", type: "text", required: true, placeholder: "e.g. Design" },
@@ -330,10 +631,10 @@ const FORM_CONFIGS = {
         { key: "related", label: "Related party", type: "text", required: true, placeholder: "e.g. [Ops,QA]" },
         { key: "progress", label: "Progress %", type: "number", required: true, placeholder: "0" },
       ],
-      required: ["id", "parent", "title", "category", "priority", "status", "start", "end", "hours", "related", "progress"],
+      required: ["parent", "title", "category", "priority", "status", "start", "end", "hours", "related", "progress"],
       map(kv) {
         return {
-          subtask_id: kv.id, task_id: kv.parent, title: kv.title, category: kv.category,
+          task_id: kv.parent, title: kv.title, category: kv.category,
           priority: kv.priority, status: kv.status,
           estimated_start_date: kv.start, estimated_end_date: kv.end,
           actual_start_date: kv.actual_start || "", actual_end_date: kv.actual_end || "",
@@ -420,15 +721,13 @@ const FORM_CONFIGS = {
       title: "Create Log",
       script: "workload_upsert_log.py",
       fields: [
-        { key: "id", label: "Log ID", type: "text", required: true, placeholder: "e.g. LOG-001" },
-        { key: "parent", label: "Parent subtask ID", type: "text", required: true, placeholder: "e.g. SUB-001" },
         { key: "date", label: "Date", type: "date", required: true },
         { key: "hours", label: "Worktime (hours)", type: "number", required: true, placeholder: "e.g. 4" },
         { key: "summary", label: "Summary", type: "text", required: true, placeholder: "e.g. Designed mockups in Figma" },
       ],
-      required: ["id", "parent", "date", "hours", "summary"],
+      required: ["date", "hours", "summary"],
       map(kv) {
-        return { log_id: kv.id, subtask_id: kv.parent, date: kv.date, worktime: kv.hours, summary: kv.summary };
+        return { date: kv.date, worktime: kv.hours, summary: kv.summary };
       },
       buildArgs(record, year) {
         return [
@@ -474,7 +773,7 @@ const FORM_CONFIGS = {
  */
 async function showFormModal(tp, config, current) {
   const api = getObsidianApi(tp);
-  if (!api || !api.Setting) return null;
+  if (!api || !api.Setting) return FORM_UNAVAILABLE;
 
   const isUpdate = !!current;
   const title = config.title;
@@ -507,11 +806,9 @@ async function showFormModal(tp, config, current) {
 
         if (field.type === "select") {
           setting.addDropdown((cb) => {
-            for (const opt of field.options) {
-              cb.addOption(opt, opt || "(empty)");
-            }
-            cb.setValue(defaultValue || field.options[0] || "");
+            fillDropdown(field, cb, selectedValues(inputs), defaultValue || field.default || "");
             inputs[field.key] = cb;
+            cb.onChange(() => refreshDependentSelects(config.fields, inputs, field.key));
           });
         } else if (field.type === "date") {
           setting.addText((cb) => {
@@ -604,7 +901,7 @@ async function showFormModal(tp, config, current) {
     };
 
     modal.onClose = () => {
-      contentEl.empty();
+      modal.contentEl.empty();
       resolve(modal.result);
     };
 
@@ -630,20 +927,21 @@ function applyCurrentValues(config, current) {
 // ===== Batch form operations =====
 
 async function batchCreate(tp, entityName) {
-  const year = await pickYear(tp);
-  const config = FORM_CONFIGS[entityName]?.create;
-  if (!config) throw new Error(`No form config for create_${entityName}`);
+  const context = buildCreateContext(tp);
+  const config = buildRuntimeFormConfig(entityName, "create", context);
 
   // Try the HTML form modal
   const values = await showFormModal(tp, config, null);
+  const year = values?.year || context.defaultYear;
 
   // Fallback if modal unavailable
-  if (values === null || values === undefined) {
+  if (shouldUseLegacyFallback(values)) {
     notify("Form modal unavailable — falling back to individual prompts.", 4000);
     return await legacyCreate(tp, entityName, year);
   }
+  if (wasFormCancelled(values)) return;
 
-  const record = config.map(values);
+  const record = withGeneratedCreateId(entityName, config.map(values), year, context);
   const args = config.buildArgs(record, year);
   const output = runPython(config.script, args);
   const payload = JSON.parse(output);
@@ -682,10 +980,11 @@ async function batchUpdate(tp, entityName) {
 
   const values = await showFormModal(tp, config, current);
 
-  if (values === null || values === undefined) {
+  if (shouldUseLegacyFallback(values)) {
     notify("Form modal unavailable — falling back to individual prompts.", 4000);
     return await legacyUpdate(tp, entityName, year, identifier, current);
   }
+  if (wasFormCancelled(values)) return;
 
   if (Object.keys(values).length === 0) {
     showResult("No changes submitted.");
@@ -715,7 +1014,6 @@ async function legacyUpdate(tp, entityName, year, identifier, current) {
 }
 
 async function legacyCreateTask(tp, year) {
-  const identifier = await promptRequired(tp, "Task ID");
   const title = await promptRequired(tp, "Task title");
   const priority = await promptChoice(tp, "Priority", ["High", "Medium", "Low"], "Medium");
   const status = await promptChoice(tp, "Status", ["Planning", "In Progress", "Completed"], "Planning");
@@ -724,6 +1022,7 @@ async function legacyCreateTask(tp, year) {
   const actualStart = await tp.system.prompt("Actual start date (YYYY-MM-DD, optional)", "", true);
   const actualEnd = await tp.system.prompt("Actual end date (YYYY-MM-DD, optional)", "", true);
   const project = await promptRequired(tp, "Project");
+  const identifier = nextTaskId(year, estimatedStart, runListPython("tasks", year));
   const payload = JSON.parse(runPython("workload_upsert_task.py", ["--base-dir", ROOT_RELATIVE, "--year", year, "--mode", "create", "--id", identifier, "--title", title, "--priority", priority, "--status", status, "--estimated-start-date", estimatedStart, "--estimated-end-date", estimatedEnd, "--project", project, ...(String(actualStart || "").trim() ? ["--actual-start-date", String(actualStart).trim()] : []), ...(String(actualEnd || "").trim() ? ["--actual-end-date", String(actualEnd).trim()] : []), "--json"]));
   showResult(payload.message);
 }
@@ -752,8 +1051,8 @@ async function legacyUpdateTask(tp, year, identifier, current) {
 }
 
 async function legacyCreateSubtask(tp, year) {
-  const identifier = await promptRequired(tp, "Subtask ID");
-  const taskId = await promptRequired(tp, "Parent task ID");
+  const task = await pickTask(tp, year);
+  const taskId = task.id;
   const title = await promptRequired(tp, "Subtask title");
   const category = await promptRequired(tp, "Category");
   const priority = await promptChoice(tp, "Priority", ["High", "Medium", "Low"], "Medium");
@@ -766,6 +1065,7 @@ async function legacyCreateSubtask(tp, year) {
   const actualHours = await tp.system.prompt("Actual hours (optional)", "", true);
   const relatedParty = await promptRequired(tp, "Related party (example: [Ops,QA])");
   const progressPercent = await promptRequired(tp, "Progress percent", "0");
+  const identifier = nextSubtaskId(taskId, runListPython("subtasks", year, taskId));
   const payload = JSON.parse(runPython("workload_upsert_subtask.py", ["--base-dir", ROOT_RELATIVE, "--year", year, "--mode", "create", "--id", identifier, "--task-id", taskId, "--title", title, "--category", category, "--priority", priority, "--status", status, "--estimated-start-date", estimatedStart, "--estimated-end-date", estimatedEnd, "--estimated-hours", estimatedHours, "--related-party", relatedParty, "--progress-percent", progressPercent, ...(String(actualStart || "").trim() ? ["--actual-start-date", String(actualStart).trim()] : []), ...(String(actualEnd || "").trim() ? ["--actual-end-date", String(actualEnd).trim()] : []), ...(String(actualHours || "").trim() ? ["--actual-hours", String(actualHours).trim()] : []), "--json"]));
   showResult(payload.message);
 }
@@ -804,11 +1104,13 @@ async function legacyUpdateSubtask(tp, year, identifier, current) {
 }
 
 async function legacyCreateLog(tp, year) {
-  const identifier = await promptRequired(tp, "Log ID");
-  const subtaskId = await promptRequired(tp, "Parent subtask ID");
+  const task = await pickTask(tp, year);
+  const subtask = await pickSubtask(tp, year, task.id);
+  const subtaskId = subtask.id;
   const logDate = await promptRequired(tp, "Log date (YYYY-MM-DD)", tp.date.now("YYYY-MM-DD"));
   const worktime = await promptRequired(tp, "Worktime (hours)");
   const summary = await promptRequired(tp, "Summary");
+  const identifier = nextLogId(subtaskId, runListPython("logs", year, subtaskId));
   const payload = JSON.parse(runPython("workload_upsert_log.py", ["--base-dir", ROOT_RELATIVE, "--year", year, "--mode", "create", "--id", identifier, "--subtask-id", subtaskId, "--date", logDate, "--worktime", worktime, "--summary", summary, "--json"]));
   showResult(payload.message);
 }
@@ -836,7 +1138,7 @@ async function runAction(action, tp) {
   }
 }
 
-module.exports = {
+const exported = {
   async create_task(tp) {
     await runAction(() => batchCreate(tp, "task"), tp);
     return "";
@@ -862,3 +1164,15 @@ module.exports = {
     return "";
   },
 };
+exported.create_subtask.__test__ = {
+  buildRuntimeFormConfig,
+  buildCreateContextFromRows,
+  nextTaskId,
+  nextSubtaskId,
+  nextLogId,
+  FORM_UNAVAILABLE,
+  shouldUseLegacyFallback,
+  wasFormCancelled,
+};
+
+module.exports = exported;

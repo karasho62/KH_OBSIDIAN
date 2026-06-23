@@ -6,7 +6,7 @@ import sys
 
 from workload_intake_common import (
     IntakeError,
-    load_sheet,
+    load_sheet_optional,
 )
 from workload_sheet_utils import excel_serial_to_date_string
 
@@ -23,7 +23,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def list_tasks(base_dir: str, year: str) -> list[dict]:
-    _, _, rows = load_sheet(base_dir, year, "tasks-database.sheet")
+    _, _, rows = load_sheet_optional(base_dir, year, "tasks-database.sheet")
     return [
         {
             "id": row.get("task_id", ""),
@@ -35,7 +35,7 @@ def list_tasks(base_dir: str, year: str) -> list[dict]:
 
 
 def list_subtasks(base_dir: str, year: str, task_id: str | None) -> list[dict]:
-    _, _, rows = load_sheet(base_dir, year, "subtasks-database.sheet")
+    _, _, rows = load_sheet_optional(base_dir, year, "subtasks-database.sheet")
     result = []
     for row in rows:
         if task_id and row.get("task_id", "") != task_id:
@@ -50,7 +50,7 @@ def list_subtasks(base_dir: str, year: str, task_id: str | None) -> list[dict]:
 
 
 def list_logs(base_dir: str, year: str, subtask_id: str | None) -> list[dict]:
-    _, _, rows = load_sheet(base_dir, year, "logs-database.sheet")
+    _, _, rows = load_sheet_optional(base_dir, year, "logs-database.sheet")
     result = []
     for row in rows:
         if subtask_id and row.get("subtask_id", "") != subtask_id:

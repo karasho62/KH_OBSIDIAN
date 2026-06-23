@@ -1,24 +1,40 @@
 from __future__ import annotations
 
+import argparse
 import re
 import sys
-from pathlib import Path
 from typing import Any
 
-from workload_sheet_utils import read_sheet_payload, rows_as_dicts
+from workload_intake_common import (
+    IntakeError,
+    STATUS_VALUES,
+    collect_ids_across_years,
+    load_sheet,
+)
+from workload_sheet_utils import normalize_date_value
 
 
-BASE = Path("HYA/Workload/2026")
-MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-TIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2})?$")
-STATUSES = {"Not Started", "In Progress", "On Hold", "Done", "Cancelled"}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Validate a workload three-sheet year directory.")
+    parser.add_argument("--base-dir", default="HYA/Workload")
+    parser.add_argument("--year", default="2026")
+    return parser
 
 
 def main() -> None:
-    tasks = rows_as_dicts(read_sheet_payload(BASE / "tasks-database.sheet"))
-    subtasks = rows_as_dicts(read_sheet_payload(BASE / "subtasks-database.sheet"))
-    logs = rows_as_dicts(read_sheet_payload(BASE / "logs-database.sheet"))
+    parser = build_parser()
+    args = parser.parse_args()
+
+    try:
+        _, _, tasks = load_sheet(args.base_dir, args.year, "tasks-database.sheet")
+        _, _, subtasks = load_sheet(args.base_dir, args.year, "subtasks-database.sheet")
+        _, _, logs = load_sheet(args.base_dir, args.year, "logs-database.sheet")
+    except IntakeError as exc:
+        print(str(exc))
+        sys.exit(1)
 
     errors: list[str] = []
     errors.extend(check_unique(tasks, "task_id", "tasks"))
@@ -27,48 +43,68 @@ def main() -> None:
 
     task_ids = {str(row.get("task_id", "")) for row in tasks}
     subtask_ids = {str(row.get("subtask_id", "")) for row in subtasks}
+    all_task_ids = collect_ids_across_years(args.base_dir, "tasks-database.sheet", "task_id")
+    all_subtask_ids = collect_ids_across_years(args.base_dir, "subtasks-database.sheet", "subtask_id")
 
     for row in tasks:
         require(row, "task_id", "task", errors)
-        require(row, "month", "task", errors)
         require(row, "title", "task", errors)
-        check_month(row, "month", "task", errors)
-        check_month(row, "start_month", "task", errors, allow_empty=True)
-        check_month(row, "end_month", "task", errors, allow_empty=True)
-        check_date(row, "start_date", "task", errors, allow_empty=True)
-        check_date(row, "due_date", "task", errors, allow_empty=True)
+        require(row, "priority", "task", errors)
+        require(row, "status", "task", errors)
+        require(row, "estimated_start_date", "task", errors)
+        require(row, "estimated_end_date", "task", errors)
+        require(row, "project", "task", errors)
+        check_status(row, "task", errors)
+        check_date(row, "estimated_start_date", "task", errors)
+        check_date(row, "estimated_end_date", "task", errors)
+        check_date(row, "actual_start_date", "task", errors, allow_empty=True)
+        check_date(row, "actual_end_date", "task", errors, allow_empty=True)
 
     for row in subtasks:
         require(row, "subtask_id", "subtask", errors)
         require(row, "task_id", "subtask", errors)
-        require(row, "month", "subtask", errors)
         require(row, "title", "subtask", errors)
+        require(row, "category", "subtask", errors)
+        require(row, "priority", "subtask", errors)
         require(row, "status", "subtask", errors)
-        if row.get("task_id") not in task_ids:
+        require(row, "estimated_start_date", "subtask", errors)
+        require(row, "estimated_end_date", "subtask", errors)
+        require(row, "estimated_hours", "subtask", errors)
+        require(row, "related_party", "subtask", errors)
+        require(row, "progress_percent", "subtask", errors)
+        if str(row.get("task_id", "")) not in all_task_ids:
             errors.append(f"subtask {row.get('subtask_id')} references missing task {row.get('task_id')}")
-        if row.get("status") and row.get("status") not in STATUSES:
-            errors.append(f"subtask {row.get('subtask_id')} has invalid status {row.get('status')}")
-        check_month(row, "month", "subtask", errors)
-        check_month(row, "start_month", "subtask", errors, allow_empty=True)
-        check_month(row, "end_month", "subtask", errors, allow_empty=True)
-        check_date(row, "start_date", "subtask", errors, allow_empty=True)
-        check_date(row, "due_date", "subtask", errors, allow_empty=True)
-        check_date(row, "completed_date", "subtask", errors, allow_empty=True)
+        check_status(row, "subtask", errors)
+        check_date(row, "estimated_start_date", "subtask", errors)
+        check_date(row, "estimated_end_date", "subtask", errors)
+        check_date(row, "actual_start_date", "subtask", errors, allow_empty=True)
+        check_date(row, "actual_end_date", "subtask", errors, allow_empty=True)
+        check_numeric(row, "estimated_hours", "subtask", errors)
+        check_numeric(row, "actual_hours", "subtask", errors, allow_empty=True)
+        check_numeric(row, "progress_percent", "subtask", errors)
+        progress_value = row.get("progress_percent")
+        if progress_value not in ("", None):
+            progress = float(progress_value)
+            if progress < 0 or progress > 100:
+                errors.append(f"subtask {row.get('subtask_id')} progress_percent out of range: {progress_value}")
 
     for row in logs:
         require(row, "log_id", "log", errors)
         require(row, "subtask_id", "log", errors)
-        require(row, "time", "log", errors)
+        require(row, "date", "log", errors)
+        require(row, "worktime", "log", errors)
         require(row, "summary", "log", errors)
-        if row.get("subtask_id") not in subtask_ids:
+        if str(row.get("subtask_id", "")) not in all_subtask_ids:
             errors.append(f"log {row.get('log_id')} references missing subtask {row.get('subtask_id')}")
-        if row.get("time") and not TIME_RE.match(str(row.get("time"))):
-            errors.append(f"log {row.get('log_id')} has invalid time {row.get('time')}")
+        check_date(row, "date", "log", errors)
+        check_numeric(row, "worktime", "log", errors)
 
     tasks_with_subtasks = {str(row.get("task_id", "")) for row in subtasks}
     draft_tasks = sorted(task_ids - tasks_with_subtasks)
 
-    print(f"tasks={len(tasks)} subtasks={len(subtasks)} logs={len(logs)} draft_tasks={len(draft_tasks)}")
+    print(
+        f"year={args.year} tasks={len(tasks)} subtasks={len(subtasks)} logs={len(logs)} draft_tasks={len(draft_tasks)}"
+    )
     if draft_tasks:
         print("draft_tasks=" + ", ".join(draft_tasks))
 
@@ -96,18 +132,10 @@ def require(row: dict[str, Any], key: str, label: str, errors: list[str]) -> Non
         errors.append(f"{label} row {row.get('_row')} missing {key}")
 
 
-def check_month(
-    row: dict[str, Any],
-    key: str,
-    label: str,
-    errors: list[str],
-    allow_empty: bool = False,
-) -> None:
-    value = str(row.get(key, "") or "")
-    if allow_empty and not value:
-        return
-    if value and not MONTH_RE.match(value):
-        errors.append(f"{label} row {row.get('_row')} invalid {key}: {value}")
+def check_status(row: dict[str, Any], label: str, errors: list[str]) -> None:
+    value = str(row.get("status", "") or "")
+    if value and value not in STATUS_VALUES:
+        errors.append(f"{label} row {row.get('_row')} invalid status: {value}")
 
 
 def check_date(
@@ -117,10 +145,35 @@ def check_date(
     errors: list[str],
     allow_empty: bool = False,
 ) -> None:
-    value = str(row.get(key, "") or "")
-    if allow_empty and not value:
+    value = row.get(key, "")
+    if allow_empty and value in ("", None):
         return
-    if value and not DATE_RE.match(value):
+    if value in ("", None):
+        return
+    try:
+        normalized = normalize_date_value(value)
+    except ValueError:
+        errors.append(f"{label} row {row.get('_row')} invalid {key}: {value}")
+        return
+    if normalized and not DATE_RE.match(normalized):
+        errors.append(f"{label} row {row.get('_row')} invalid {key}: {value}")
+
+
+def check_numeric(
+    row: dict[str, Any],
+    key: str,
+    label: str,
+    errors: list[str],
+    allow_empty: bool = False,
+) -> None:
+    value = row.get(key, "")
+    if allow_empty and value in ("", None):
+        return
+    if value in ("", None):
+        return
+    try:
+        float(value)
+    except (TypeError, ValueError):
         errors.append(f"{label} row {row.get('_row')} invalid {key}: {value}")
 
 
