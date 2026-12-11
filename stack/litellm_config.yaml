@@ -1,0 +1,122 @@
+# =============================================================================
+# AI-Lab LiteLLM Gateway Configuration (D:\ai-lab\stack\litellm_config.yaml)
+# Routes multi-PC LAN/Tailscale clients (:4000/v1) to Native Windows Basalt
+# (:8080/v1) with virtual API keys, Vision/Tool passthrough, and fast non-think
+# task routing for Open WebUI + SearXNG.
+# =============================================================================
+
+model_list:
+  # ---------------------------------------------------------------------------
+  # 1. Primary Deep-Reasoning + Vision + Tool-Calling Model (Default)
+  #    Use in Cursor, Claude Code, Cherry Studio, Open WebUI, and Zotero/Jasminum
+  # ---------------------------------------------------------------------------
+  - model_name: qwen4-35b-a3b
+    litellm_params:
+      model: openai/qwen4-35b-a3b
+      api_base: http://host.docker.internal:8080/v1
+      api_key: os.environ/BASALT_API_KEY
+      timeout: 600
+    model_info:
+      supports_vision: true
+      supports_function_calling: true
+      supports_parallel_function_calling: true
+      max_input_tokens: 131072
+      max_output_tokens: 32768
+      input_cost_per_token: 0.0
+      output_cost_per_token: 0.0
+
+  # ---------------------------------------------------------------------------
+  # 2. Friendly Local Alias (identical capabilities & multimodal passthrough)
+  # ---------------------------------------------------------------------------
+  - model_name: local-qwen4
+    litellm_params:
+      model: openai/qwen4-35b-a3b
+      api_base: http://host.docker.internal:8080/v1
+      api_key: os.environ/BASALT_API_KEY
+      timeout: 600
+    model_info:
+      supports_vision: true
+      supports_function_calling: true
+      supports_parallel_function_calling: true
+      max_input_tokens: 131072
+      max_output_tokens: 32768
+      input_cost_per_token: 0.0
+      output_cost_per_token: 0.0
+
+  # ---------------------------------------------------------------------------
+  # 3. Instant Non-Thinking Alias (`reasoning_effort: "none"`)
+  #    Pre-wired as Open WebUI's `TASK_MODEL` so auto-title, tag, and SearXNG
+  #    search-query generation respond immediately without burning <think> tokens.
+  #    Also ideal for quick translations, CNKI metadata cleanups, & fast Q&A.
+  # ---------------------------------------------------------------------------
+  - model_name: qwen4-fast
+    litellm_params:
+      model: openai/qwen4-35b-a3b
+      api_base: http://host.docker.internal:8080/v1
+      api_key: os.environ/BASALT_API_KEY
+      reasoning_effort: "none"
+      extra_body:
+        enable_thinking: false
+        chat_template_kwargs:
+          enable_thinking: false
+      timeout: 300
+    model_info:
+      supports_vision: true
+      supports_function_calling: true
+      supports_parallel_function_calling: true
+      max_input_tokens: 131072
+      max_output_tokens: 16384
+      input_cost_per_token: 0.0
+      output_cost_per_token: 0.0
+
+  # ---------------------------------------------------------------------------
+  # Optional Cloud Fallback Models (uncomment keys in .env + entries below)
+  # Note: If behind Mainland network, enable Clash "Allow LAN" + CONTAINER_HTTP_PROXY
+  # ---------------------------------------------------------------------------
+  # - model_name: gemini-2.5-flash
+  #   litellm_params:
+  #     model: gemini/gemini-2.5-flash
+  #     api_key: os.environ/GEMINI_API_KEY
+  #
+  # - model_name: gemini-2.5-pro
+  #   litellm_params:
+  #     model: gemini/gemini-2.5-pro
+  #     api_key: os.environ/GEMINI_API_KEY
+  #
+  # - model_name: claude-sonnet-4-5
+  #   litellm_params:
+  #     model: anthropic/claude-sonnet-4-5
+  #     api_key: os.environ/ANTHROPIC_API_KEY
+  #
+  # - model_name: gpt-4.1
+  #   litellm_params:
+  #     model: openai/gpt-4.1
+  #     api_key: os.environ/OPENAI_API_KEY
+
+litellm_settings:
+  drop_params: true
+  # Forward session-affinity headers (Claude Code / OpenCode / Cursor) to Basalt's KV slot router
+  forward_client_headers_to_llm_api: true
+  num_retries: 2
+  request_timeout: 600
+  telemetry: false
+
+  # --- Optional Observability A: 0-RAM Langfuse Cloud (uncomment LANGFUSE_* in .env) ---
+  # success_callback: ["langfuse"]
+  # failure_callback: ["langfuse"]
+
+  # --- Optional Observability B: Local Arize Phoenix (`.\stack.ps1 dev` or `full`) ---
+  # Uncomment below when running the `phoenix` profile (http://localhost:6006):
+  # callbacks: ["arize_phoenix"]
+
+# router_settings:
+#   # Optional automatic cloud fallback if local Basalt is stopped during gaming/travel:
+#   fallbacks:
+#     - qwen4-35b-a3b: ["gemini-2.5-flash"]
+#     - qwen4-fast: ["gemini-2.5-flash"]
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
+  store_model_in_db: true
+  disable_spend_logs: false

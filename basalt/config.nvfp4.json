@@ -1,0 +1,44 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "models/Qwen4-35B-A3B-NVFP4.basalt",
+      "alias": "qwen4-35b-a3b",
+      "gpu": "0",
+      // 初始稳跑 128K 上下文
+      "max-context": 131072,
+      // v0.7.3 Tensor Core NVFP4 KV Cache，较 int8 省约 40% 显存
+      "kv": "nvfp4",
+      // 从 D 盘 NVMe SSD 直读 20B n-gram 查表，省约 11 GB 内存
+      "ple-io": "direct",
+      // 图片编码按需临时借显存，平时占 0 MB
+      "vision": "dynamic",
+      // 2 路连续批处理，适合本地 Agent 并发调试
+      "max-running": 2,
+      // 防止客户端传参 max_tokens 超出剩余上下文报错
+      "fit-max-tokens": true,
+      // 思考块内连续完成 6 个代码块即自动收束回答，防止草稿改写死循环
+      "thinking-max-codeblocks": 6
+    }
+  ],
+  "engine": {
+    // 桌面应用切核显后留 1024 MiB 显存安全垫
+    "vram-reserve-mib": 1024,
+    // 32GB 内存安全保护线
+    "ram-reserve-mib": 2048,
+    // 多机共享长会话 NVMe 落盘缓存（16 GiB，零常驻内存占用，避免写入 C 盘默认缓存）
+    "conversation-cache-disk-mib": 16384,
+    // 限制单次异步落盘队列瞬时内存上限为 1.5 GiB（默认 4 GiB），保护 32GB 主机内存余量
+    "conversation-cache-disk-queue-mib": 1536,
+    "conversation-cache-dir": "D:\\ai-lab\\basalt\\cache\\nvfp4"
+  },
+  "server": {
+    "host": "0.0.0.0",
+    "port": 8080,
+    // 允许 Tailscale MagicDNS 主机名、100.x.y.z 及 Docker 容器 host.docker.internal 访问
+    "allowed-host": ["*"],
+    // 允许跨设备浏览器客户端携带 Bearer API Key 跨域调用 /v1/*
+    "cors-origin": ["*"],
+    "health-loading": 503
+  }
+}

@@ -1,0 +1,43 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "models/Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt",
+      "alias": "qwen4-35b-a3b",
+      "gpu": "0",
+      // 先稳跑 128K；如需跑超长文档 RAG，可直接改为 262144 (256K)
+      "max-context": 131072,
+      // v0.7.3 Tensor Core NVFP4 KV Cache
+      "kv": "nvfp4",
+      // 从 D 盘 NVMe SSD 直读 20B n-gram 查表，极大节省内存
+      "ple-io": "direct",
+      // 视觉按需借用显存
+      "vision": "dynamic",
+      // 4 路连续批处理（弹性 NVFP4 KV 仅增约 0.12 GiB 显存），消除多机 + Open WebUI + Agent 并发排队
+      "max-running": 4,
+      "fit-max-tokens": true,
+      // 思考块内连续完成 6 个代码块即自动收束回答，防止草稿改写死循环
+      "thinking-max-codeblocks": 6
+    }
+  ],
+  "engine": {
+    "vram-reserve-mib": 1024,
+    "ram-reserve-mib": 2048,
+    // STQ-16GB 溢出至内存的专家仅 ~1.7 GiB；限制上限 3 GiB 避免多锁可借内存，与 WSL2/Docker 稳定共存（0 SSD 溢出）
+    "resident-budget-gib": 3,
+    // 多机共享长会话 NVMe 落盘缓存（16 GiB，零常驻内存占用，避免写入 C 盘默认缓存）
+    "conversation-cache-disk-mib": 16384,
+    // 限制单次异步落盘队列瞬时内存上限为 1.5 GiB（默认 4 GiB），适配 Docker 并行内存预算
+    "conversation-cache-disk-queue-mib": 1536,
+    "conversation-cache-dir": "D:\\ai-lab\\basalt\\cache\\stq16g"
+  },
+  "server": {
+    "host": "0.0.0.0",
+    "port": 8080,
+    // 允许 Tailscale MagicDNS 主机名、100.x.y.z 及 Docker 容器 host.docker.internal 访问
+    "allowed-host": ["*"],
+    // 允许跨设备浏览器客户端携带 Bearer API Key 跨域调用 /v1/*
+    "cors-origin": ["*"],
+    "health-loading": 503
+  }
+}

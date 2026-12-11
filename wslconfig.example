@@ -1,0 +1,14 @@
+# Copy to: %USERPROFILE%\.wslconfig (e.g. C:\Users\<YOUR_USER>\.wslconfig)
+# Encoding: UTF-8 without BOM (or ASCII)
+# Caps WSL2 / Docker Desktop RAM on a 32GB host and keeps swap VHDX off C:\
+# Note: Do NOT enable experimental sparseVhd=true (can deadlock Docker VHDX bare mounts on cold boot).
+
+[wsl2]
+memory=6GB
+processors=6
+swap=4GB
+swapFile=D:\\ai-lab\\wsl\\swap.vhdx
+localhostForwarding=true
+
+[experimental]
+autoMemoryReclaim=gradual

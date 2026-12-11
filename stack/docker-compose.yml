@@ -1,0 +1,267 @@
+# =============================================================================
+# AI-Lab Modular Docker Stack (D:\ai-lab\stack\docker-compose.yml)
+#
+# Storage Policy : 100% bind-mounted inside D:\ai-lab\stack\data\* (zero named
+#                  or anonymous volumes, zero C:\ drive leakage).
+# VRAM Policy    : ZERO GPU reservations — 100% of RTX 5060 Ti 16GB VRAM stays
+#                  dedicated to Native Windows Basalt v0.7.3 (:8080).
+# Profiles       :
+#   - core     : postgres (pgvector:pg16) + litellm (:4000)
+#   - research : searxng (127.0.0.1:8888) + open-webui (:3000, CPU bilingual RAG)
+#   - phoenix  : arize phoenix (:6006 UI / 127.0.0.1:4317 OTLP gRPC)
+#   - n8n      : n8n workflow automation (:5678, Asia/Hong_Kong)
+# =============================================================================
+
+name: ai-lab-stack
+
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  # ===========================================================================
+  # PROFILE: core — PostgreSQL 16 + pgvector (`litellm` & `rag_dev` databases)
+  # Bound strictly to 127.0.0.1:5432 for local portfolio dev safety
+  # ===========================================================================
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: ailab-postgres
+    profiles: ["core"]
+    restart: unless-stopped
+    mem_limit: 512m
+    ports:
+      - "127.0.0.1:5432:5432"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ailab}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: postgres
+      PGDATA: /var/lib/postgresql/data/pgdata
+      TZ: Asia/Hong_Kong
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=128MB"
+      - "-c"
+      - "work_mem=8MB"
+      - "-c"
+      - "maintenance_work_mem=64MB"
+      - "-c"
+      - "max_connections=50"
+    volumes:
+      - ./data/postgres:/var/lib/postgresql/data
+      - ./init-db.sql:/docker-entrypoint-initdb.d/01-init-db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-ailab} -d litellm"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 10s
+    networks:
+      - ailab-net
+    logging: *default-logging
+
+  # ===========================================================================
+  # PROFILE: core — LiteLLM AI Gateway & Virtual API Key Server (:4000)
+  # Shared across LAN / Tailscale (protected by Zero-Trust firewall & virtual keys)
+  # ===========================================================================
+  litellm:
+    image: ghcr.io/berriai/litellm:main-stable
+    container_name: ailab-litellm
+    profiles: ["core"]
+    restart: unless-stopped
+    mem_limit: 900m
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "0.0.0.0:4000:4000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    command:
+      - "--config"
+      - "/app/config.yaml"
+      - "--port"
+      - "4000"
+      - "--num_workers"
+      - "1"
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-ailab}:${POSTGRES_PASSWORD}@postgres:5432/litellm
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      LITELLM_SALT_KEY: ${LITELLM_SALT_KEY}
+      BASALT_API_KEY: ${BASALT_API_KEY}
+      STORE_MODEL_IN_DB: "True"
+      LITELLM_LOG: INFO
+      # Optional Cloud Fallback & Observability keys (from .env if uncommented)
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      LANGFUSE_HOST: ${LANGFUSE_HOST:-https://cloud.langfuse.com}
+      PHOENIX_COLLECTOR_HTTP_ENDPOINT: http://phoenix:6006/v1/traces
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://phoenix:6006/v1/traces
+      # Optional outbound proxy (internal traffic bypassed via NO_PROXY)
+      HTTP_PROXY: ${CONTAINER_HTTP_PROXY:-}
+      HTTPS_PROXY: ${CONTAINER_HTTP_PROXY:-}
+      NO_PROXY: ${CONTAINER_NO_PROXY:-localhost,127.0.0.1,::1,host.docker.internal,postgres,litellm,searxng,open-webui,phoenix,n8n,hf-mirror.com}
+      no_proxy: ${CONTAINER_NO_PROXY:-localhost,127.0.0.1,::1,host.docker.internal,postgres,litellm,searxng,open-webui,phoenix,n8n,hf-mirror.com}
+      TZ: Asia/Hong_Kong
+    volumes:
+      - ./litellm_config.yaml:/app/config.yaml:ro
+    healthcheck:
+      test:
+        - "CMD"
+        - "python3"
+        - "-c"
+        - "import urllib.request; opener = urllib.request.build_opener(urllib.request.ProxyHandler({})); opener.open('http://127.0.0.1:4000/health/liveliness', timeout=5)"
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 25s
+    networks:
+      - ailab-net
+    logging: *default-logging
+
+  # ===========================================================================
+  # PROFILE: research — SearXNG Academic & Dev Meta-Search (127.0.0.1:8888)
+  # Bound strictly to 127.0.0.1 on host; queried internally by Open WebUI JSON API
+  # ===========================================================================
+  searxng:
+    image: searxng/searxng:latest
+    container_name: ailab-searxng
+    profiles: ["research"]
+    restart: unless-stopped
+    mem_limit: 384m
+    ports:
+      - "127.0.0.1:8888:8080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      SEARXNG_BASE_URL: http://localhost:8888/
+      SEARXNG_SECRET: ${SEARXNG_SECRET}
+      UWSGI_WORKERS: "2"
+      UWSGI_THREADS: "4"
+      TZ: Asia/Hong_Kong
+    volumes:
+      - ./searxng:/etc/searxng:rw
+      - ./data/searxng-cache:/var/cache/searxng:rw
+    networks:
+      - ailab-net
+    logging: *default-logging
+
+  # ===========================================================================
+  # PROFILE: research — Open WebUI (:3000)
+  # Pre-wired to LiteLLM (:4000), `qwen4-fast` task model, SearXNG JSON search,
+  # hf-mirror.com, and 0-VRAM CPU multilingual CN+EN RAG embeddings
+  # ===========================================================================
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: ailab-open-webui
+    profiles: ["research"]
+    restart: unless-stopped
+    mem_limit: 1536m
+    depends_on:
+      - searxng
+    ports:
+      - "0.0.0.0:3000:8080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      WEBUI_NAME: "AI-Lab Research & Coding Hub"
+      WEBUI_SECRET_KEY: ${WEBUI_SECRET_KEY}
+      # Pre-wired to LiteLLM Gateway
+      OPENAI_API_BASE_URL: http://litellm:4000/v1
+      OPENAI_API_KEY: ${LITELLM_MASTER_KEY}
+      ENABLE_OLLAMA_API: "False"
+      # Non-thinking fast alias for auto-title, tags, and SearXNG query generation
+      TASK_MODEL: qwen4-fast
+      TASK_MODEL_EXTERNAL: qwen4-fast
+      # SearXNG Web & Literature Search (both legacy & latest Open WebUI main keys)
+      ENABLE_RAG_WEB_SEARCH: "True"
+      RAG_WEB_SEARCH_ENGINE: searxng
+      ENABLE_WEB_SEARCH: "True"
+      WEB_SEARCH_ENGINE: searxng
+      SEARXNG_QUERY_URL: "http://searxng:8080/search?q=<query>&format=json"
+      WEB_SEARCH_RESULT_COUNT: "6"
+      WEB_SEARCH_CONCURRENT_REQUESTS: "4"
+      # CPU-Only Bilingual (Chinese CNKI + English ArXiv) SentenceTransformers RAG
+      RAG_EMBEDDING_ENGINE: ""
+      RAG_EMBEDDING_MODEL: sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
+      RAG_EMBEDDING_MODEL_AUTO_UPDATE: "False"
+      HF_ENDPOINT: ${HF_ENDPOINT:-https://hf-mirror.com}
+      CUDA_VISIBLE_DEVICES: ""
+      USE_CUDA_DOCKER: "false"
+      # Optional outbound proxy (hf-mirror & internal hosts always direct via NO_PROXY)
+      HTTP_PROXY: ${CONTAINER_HTTP_PROXY:-}
+      HTTPS_PROXY: ${CONTAINER_HTTP_PROXY:-}
+      NO_PROXY: ${CONTAINER_NO_PROXY:-localhost,127.0.0.1,::1,host.docker.internal,postgres,litellm,searxng,open-webui,phoenix,n8n,hf-mirror.com}
+      no_proxy: ${CONTAINER_NO_PROXY:-localhost,127.0.0.1,::1,host.docker.internal,postgres,litellm,searxng,open-webui,phoenix,n8n,hf-mirror.com}
+      TZ: Asia/Hong_Kong
+    volumes:
+      - ./data/open-webui:/app/backend/data
+    networks:
+      - ailab-net
+    logging: *default-logging
+
+  # ===========================================================================
+  # PROFILE: phoenix — Arize Phoenix LLM Tracing & Evals (:6006 UI / :4317 OTLP)
+  # Lightweight single-container alternative to 4GB self-hosted Langfuse v3
+  # ===========================================================================
+  phoenix:
+    image: arizephoenix/phoenix:latest
+    container_name: ailab-phoenix
+    profiles: ["phoenix"]
+    restart: unless-stopped
+    mem_limit: 1024m
+    ports:
+      - "0.0.0.0:6006:6006"
+      - "127.0.0.1:4317:4317"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      PHOENIX_WORKING_DIR: /data
+      TZ: Asia/Hong_Kong
+    volumes:
+      - ./data/phoenix:/data
+    networks:
+      - ailab-net
+    logging: *default-logging
+
+  # ===========================================================================
+  # PROFILE: n8n — Agentic Workflow Automation (:5678, Asia/Hong_Kong)
+  # ===========================================================================
+  n8n:
+    image: n8nio/n8n:latest
+    container_name: ailab-n8n
+    profiles: ["n8n"]
+    restart: unless-stopped
+    mem_limit: 768m
+    ports:
+      - "0.0.0.0:5678:5678"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      GENERIC_TIMEZONE: Asia/Hong_Kong
+      TZ: Asia/Hong_Kong
+      # Allows browser login over plain HTTP on Tailscale IPs (http://100.x.y.z:5678)
+      N8N_SECURE_COOKIE: "false"
+      # Avoids NTFS/WSL2 bind-mount chmod 0600 warning on /home/node/.n8n/config
+      N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS: "false"
+      HTTP_PROXY: ${CONTAINER_HTTP_PROXY:-}
+      HTTPS_PROXY: ${CONTAINER_HTTP_PROXY:-}
+      NO_PROXY: ${CONTAINER_NO_PROXY:-localhost,127.0.0.1,::1,host.docker.internal,postgres,litellm,searxng,open-webui,phoenix,n8n,hf-mirror.com}
+      no_proxy: ${CONTAINER_NO_PROXY:-localhost,127.0.0.1,::1,host.docker.internal,postgres,litellm,searxng,open-webui,phoenix,n8n,hf-mirror.com}
+    volumes:
+      - ./data/n8n:/home/node/.n8n
+    networks:
+      - ailab-net
+    logging: *default-logging
+
+networks:
+  ailab-net:
+    name: ailab-net
+    driver: bridge

@@ -1,0 +1,100 @@
+# =============================================================================
+# AI-Lab SearXNG Configuration (D:\ai-lab\stack\searxng\settings.yml)
+# Tuned for bilingual (English + Chinese) academic literature & developer search
+# Direct Open WebUI integration requires `json` under `search.formats`!
+# =============================================================================
+
+use_default_settings: true
+
+general:
+  instance_name: "AI-Lab Academic & Dev Search"
+  enable_metrics: false
+
+search:
+  safe_search: 0
+  autocomplete: ""
+  default_lang: "auto"
+  formats:
+    - html
+    - json
+
+server:
+  port: 8080
+  bind_address: "0.0.0.0"
+  # Overridden at runtime by SEARXNG_SECRET environment variable from stack/.env
+  secret_key: "replace-via-SEARXNG_SECRET-env"
+  limiter: false
+  image_proxy: false
+
+outgoing:
+  request_timeout: 6.0
+  max_request_timeout: 15.0
+  pool_connections: 64
+  pool_maxsize: 16
+  enable_http2: true
+  # ---------------------------------------------------------------------------
+  # Optional Outbound Proxy (for Google, Google Scholar, Semantic Scholar, DuckDuckGo)
+  # Note: ArXiv, PubMed, OpenAlex, Crossref, and Bing work DIRECTLY without proxy!
+  # Host proxy (:7897) currently binds 127.0.0.1 ONLY ("Allow LAN" OFF).
+  # To enable Google / Google Scholar scraping:
+  #   1. Enable "Allow LAN" (0.0.0.0:7897) in Clash/Mihomo on Windows host
+  #   2. Uncomment `proxies:` below and restart: `.\stack.ps1 daily`
+  # ---------------------------------------------------------------------------
+  # proxies:
+  #   all://:
+  #     - http://host.docker.internal:7897
+
+engines:
+  # --- Academic & Scientific Literature (included in `general` so Open WebUI hits them) ---
+  - name: arxiv
+    disabled: false
+    categories: [general, science]
+
+  - name: google scholar
+    disabled: false
+    categories: [general, science]
+
+  - name: pubmed
+    disabled: false
+    categories: [general, science]
+
+  - name: crossref
+    disabled: false
+    categories: [general, science]
+
+  - name: semantic scholar
+    disabled: false
+    categories: [general, science]
+
+  # OpenAlex: CAPTCHA-free global & Chinese academic metadata (250M+ works)
+  - name: openalex
+    disabled: false
+    categories: [general, science]
+
+  # --- Developer & Code Search ---
+  - name: github
+    disabled: false
+    categories: [general, it]
+
+  - name: stackoverflow
+    disabled: false
+    categories: [general, it]
+
+  # --- General & Bilingual Chinese Web (CNKI abstracts, PubScholar, NCPSSD) ---
+  - name: bing
+    disabled: false
+    categories: [general]
+
+  - name: google
+    disabled: false
+    categories: [general]
+
+  - name: duckduckgo
+    disabled: false
+    categories: [general]
+
+  # Baidu often triggers CAPTCHA blocks; capped at 3.5s so it never stalls aggregate search
+  - name: baidu
+    disabled: false
+    timeout: 3.5
+    categories: [general]

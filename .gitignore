@@ -1,0 +1,62 @@
+# =============================================================================
+# AI-Lab Strict Git Ignore Policy (D:\ai-lab\.gitignore)
+# Ensures zero secrets, zero model weights/installers, and zero runtime data
+# are ever tracked or pushed.
+# =============================================================================
+
+# --- Runtime Data, Offline Installers, WSL Disks, & Backups ---
+/backups/
+backups/
+/docker-data/
+docker-data/
+/wsl/
+wsl/
+/stack/data/
+stack/data/
+
+# --- Secrets & Environment Files ---
+.env
+.env.*
+!.env.example
+/stack/.env
+stack/.env
+!stack/.env.example
+.basalt_api_key
+**/.basalt_api_key
+
+# --- SearXNG Runtime Files (keep only settings.yml) ---
+stack/searxng/*
+!stack/searxng/settings.yml
+
+# --- Logs, Backups, Installers, & Large Model/Disk Binaries ---
+*.log
+*.reg
+*.bak
+*.msi
+*.exe
+*.zip
+*.cab
+*.sys
+*.cat
+*.inf
+*.basalt
+*.part
+*.sha256
+*.vhdx
+*.vhd
+*.sqlite
+*.sqlite3
+*.db
+
+# --- Basalt Engine Directory (ignore upstream distribution, keep authored configs/launchers) ---
+basalt/*
+!basalt/config.nvfp4.json
+!basalt/config.stq16g.json
+!basalt/start-nvfp4.ps1
+!basalt/start-stq16g.ps1
+!basalt/stop-basalt.ps1
+
+# --- OS / Editor Metadata ---
+.DS_Store
+Thumbs.db
+Desktop.ini
